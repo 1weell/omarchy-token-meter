@@ -1,4 +1,4 @@
-# Omarchy Token Meter (`local.token-meter`)
+# Omarchy Token Meter (`io.github.1weell.token-meter`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)
@@ -129,11 +129,11 @@ omarchy-token-meter/
 │   ├── omatokens-accounts         # Secret Service keyring account switcher
 │   ├── omatokens-task             # Isolated task observation recorder
 │   └── omatokens-web              # HTTP analytics API & static server (port 8765)
-├── plugin/                        # Omarchy / Quickshell bar widget (local.token-meter)
-│   ├── manifest.json              # Widget metadata and settings schema
-│   ├── Panel.qml                  # Main flyout panel, quick actions & switcher modal
-│   ├── Bucket.qml                 # Horizontal progress bar row component
-│   └── Sparkline.qml              # Canvas time-series chart with crosshair & peak readouts
+├── Panel.qml                      # Main flyout panel, quick actions & switcher modal
+├── Bucket.qml                     # Horizontal progress bar row component
+├── Sparkline.qml                  # Canvas time-series chart with crosshair & peak readouts
+├── manifest.json                  # Widget metadata and settings schema
+├── preview.png                    # Marketplace preview asset (1024x800)
 ├── systemd/
 │   ├── omarchy-tokens.service     # Background polling daemon user service
 │   └── omarchy-tokens-web.service # Web analytics dashboard user service
@@ -146,6 +146,7 @@ omarchy-token-meter/
 │   ├── test_account_switch.py     # Safe credential saving and provider switching tests
 │   ├── test_export_privacy.py     # Privacy masking, forecasting and CSV export tests
 │   └── test_token_split.py        # Token backfill and ledger integrity tests
+├── docs/screenshots/              # High-resolution documentation screenshots
 ├── install.sh                     # Symlinks binaries, installs plugin & enables services
 ├── uninstall.sh                   # Clean uninstaller (preserves historical token DB)
 ├── AGENTS.md                      # Architecture, database schema & AI session guidelines

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "local.token-meter",
+  "id": "io.github.1weell.token-meter",
   "name": "Token Meter",
   "version": "1.1.0",
   "author": "1weell",
@@ -10,7 +10,7 @@
     "bar-widget"
   ],
   "entryPoints": {
-    "barWidget": "plugin/Panel.qml"
+    "barWidget": "Panel.qml"
   },
   "barWidget": {
     "displayName": "Token Meter",

@@ -10,9 +10,11 @@ ln -sfn "$ROOT/bin/omatokens-accounts" "$HOME/.local/bin/omatokens-accounts"
 ln -sfn "$ROOT/bin/omatokens-web" "$HOME/.local/bin/omatokens-web"
 ln -sfn "$ROOT/bin/omatokens-task" "$HOME/.local/bin/omatokens-task"
 
-# Replace directory or symlink cleanly with symlink to repo plugin/
+# Symlink repo root as plugin for both new marketplace id and legacy local id
+rm -rf "$HOME/.config/omarchy/plugins/io.github.1weell.token-meter"
 rm -rf "$HOME/.config/omarchy/plugins/local.token-meter"
-ln -sfn "$ROOT/plugin" "$HOME/.config/omarchy/plugins/local.token-meter"
+ln -sfn "$ROOT" "$HOME/.config/omarchy/plugins/io.github.1weell.token-meter"
+ln -sfn "$ROOT" "$HOME/.config/omarchy/plugins/local.token-meter"
 
 rm -f "$HOME/.config/systemd/user/omarchy-tokens.service" "$HOME/.config/systemd/user/omarchy-tokens-web.service"
 cp "$ROOT/systemd/omarchy-tokens.service" "$HOME/.config/systemd/user/omarchy-tokens.service"

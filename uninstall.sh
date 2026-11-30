@@ -14,7 +14,8 @@ rm -f "$HOME/.local/bin/omatokens-accounts"
 rm -f "$HOME/.local/bin/omatokens-web"
 rm -f "$HOME/.local/bin/omatokens-task"
 
-echo "Removing Quickshell plugin symlink..."
+echo "Removing plugin symlinks..."
+rm -rf "$HOME/.config/omarchy/plugins/io.github.1weell.token-meter"
 rm -rf "$HOME/.config/omarchy/plugins/local.token-meter"
 
 echo "-------------------------------------------------------"
