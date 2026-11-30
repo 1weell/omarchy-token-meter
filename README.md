@@ -9,6 +9,29 @@ Persistent multi-account and multi-provider AI token counter, quota monitor, and
 
 ---
 
+## Screenshots
+
+<div align="center">
+  <img src="preview.png" alt="Omarchy Token Meter Bar Widget" width="620" />
+  <p><em>Bar Widget flyout with Canvas Sparkline, peak readouts, rate badge, and multi-provider breakdown</em></p>
+</div>
+
+<br />
+
+<div align="center">
+  <img src="docs/screenshots/web-models-matrix.png" alt="Web Analytics — Value Score v3 & Pareto Frontier" width="820" />
+  <p><em>Web Analytics (http://127.0.0.1:8765): Value Score v3, Pareto Frontier & Side-by-Side Model Comparison</em></p>
+</div>
+
+<br />
+
+<div align="center">
+  <img src="docs/screenshots/web-timeline-heatmap.png" alt="Web Analytics — Timeline & Heatmap" width="820" />
+  <p><em>Web Analytics: Token Split Timeline (Input, Output, Cache Read/Create) & Activity Heatmap</em></p>
+</div>
+
+---
+
 ## Highlights
 
 - **Persistent SQLite Ledger (`~/.local/share/omarchy-tokens/tokens.db`)**: High-performance SQLite in WAL mode with transactional `fcntl.flock` locks, tracking timestamped delta samples, daily aggregates, global provider watermarks, account quotas, and live currency rates.
