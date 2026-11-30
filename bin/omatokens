@@ -1,0 +1,2558 @@
+#!/usr/bin/env python3
+"""omatokens: Persistent multi-account & multi-provider AI token meter for Omarchy.
+
+Reads ~/.local/state/omarchy/agents/usage/*.json and ~/.cache/omarchy/agent-usage/
+plus active account metadata (keyring for agy, ~/.gemini/google_accounts.json,
+~/.codex/auth.json), tracks deltas and quota burn-rates into SQLite
+(~/.local/share/omarchy-tokens/tokens.db), and serves CLI + JSON payloads.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Iterator
+
+VERSION = "1.1.0"
+
+HOME = Path.home()
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
+XDG_CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache"))
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share"))
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+
+USAGE_DIR = XDG_STATE / "omarchy" / "agents" / "usage"
+AGENT_CACHE_DIR = XDG_CACHE / "omarchy" / "agent-usage"
+AGY_DIR = Path(os.environ.get("AGY_DIR") or (HOME / ".gemini" / "antigravity-cli"))
+DATA_DIR = XDG_DATA / "omarchy-tokens"
+DB_PATH = DATA_DIR / "tokens.db"
+LOCK_PATH = DATA_DIR / "sync.lock"
+CONFIG_DIR = XDG_CONFIG / "omarchy-tokens"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "interval_s": 30,
+    "bar_label_mode": "today",
+    "high_token_threshold": 50000000,
+    "custom_days": 14,
+    "currency": "USD",
+    "account_aliases": {},
+}
+
+DEFAULT_USD_BRL = 5.80
+USD_BRL_TTL_S = 3600
+
+# Approximate blended API pricing (USD per 1M tokens: input, output, cache_read)
+PROVIDER_RATES_PER_M: dict[str, tuple[float, float, float]] = {
+    "agy": (1.25, 5.00, 0.125),
+    "antigravity": (1.25, 5.00, 0.125),
+    "codex": (2.50, 10.00, 0.25),
+    "claude": (3.00, 15.00, 0.30),
+    "openrouter": (0.40, 1.20, 0.05),
+}
+
+# Per-model pricing overrides & role hints (matched in order, case-insensitive substring)
+MODEL_RATE_RULES: tuple[tuple[str, tuple[float, float, float], str], ...] = (
+    ("flash-lite", (0.10, 0.40, 0.025), "Fast & cheap"),
+    ("flash-low", (0.15, 0.60, 0.0375), "Fast & cheap"),
+    ("flash", (0.30, 2.50, 0.075), "Fast & cheap"),
+    ("hydrogen-low", (0.80, 4.00, 0.08), "Everyday coding"),
+    ("hydrogen-medium", (1.25, 8.00, 0.125), "Balanced coding"),
+    ("hydrogen-tiered-xhigh", (2.50, 14.00, 0.25), "Deep reasoning"),
+    ("hydrogen-tiered-high", (2.00, 12.00, 0.20), "Deep reasoning"),
+    ("hydrogen-high", (2.00, 12.00, 0.20), "Deep reasoning"),
+    ("hydrogen", (1.25, 8.00, 0.125), "Balanced coding"),
+    ("neon-high", (2.50, 15.00, 0.25), "Complex coding"),
+    ("neon", (1.50, 10.00, 0.15), "Coding & design"),
+    ("carbon", (2.00, 12.00, 0.20), "Heavy coding"),
+    ("argon", (4.00, 20.00, 0.40), "Flagship / Ultra"),
+    ("gemini-2.5-pro", (1.25, 10.00, 0.125), "Coding & design"),
+    ("gemini-pro", (1.25, 10.00, 0.125), "Coding & design"),
+    ("opus", (15.00, 75.00, 1.50), "Heavy reasoning"),
+    ("sonnet", (3.00, 15.00, 0.30), "Coding & review"),
+    ("haiku", (0.80, 4.00, 0.08), "Fast & cheap"),
+    ("codex-auto-review", (1.25, 5.00, 0.125), "Auto review"),
+    ("terra", (0.60, 2.40, 0.06), "Fast & cheap"),
+    ("luna", (1.75, 7.00, 0.175), "Balanced coding"),
+    ("sol", (2.50, 10.00, 0.25), "Coding & agents"),
+    ("mini", (0.40, 1.60, 0.04), "Fast & cheap"),
+    ("nano", (0.15, 0.60, 0.015), "Fast & cheap"),
+    ("gpt-5", (2.50, 10.00, 0.25), "Coding & agents"),
+    ("nemotron", (0.40, 1.20, 0.04), "Budget open model"),
+    ("deepseek", (0.30, 1.10, 0.03), "Budget open model"),
+    ("qwen", (0.30, 1.10, 0.03), "Budget open model"),
+    ("o3", (10.00, 40.00, 2.50), "Deep reasoning"),
+    ("o1", (15.00, 60.00, 7.50), "Deep reasoning"),
+)
+
+RATE_TABLE_VERSION = "2026-11-21"
+RATE_TABLE_SOURCE = "Estimated API-equivalent rates (MODEL_RATE_RULES)"
+
+_RUNNING = True
+_LAST_AGY_REFRESH = 0.0
+_CONFIG_CORRUPT = False
+_WARNED_KEYS: set[str] = set()
+
+
+class AGYBackfillIncomplete(RuntimeError):
+    """A transcript import cannot safely replace existing history."""
+
+
+def _warn_once(key: str, msg: str) -> None:
+    if key not in _WARNED_KEYS:
+        _WARNED_KEYS.add(key)
+        print(f"omatokens: warning: {msg}", file=sys.stderr, flush=True)
+
+
+def _handle_sig(_signum: int, _frame: Any) -> None:
+    global _RUNNING
+    _RUNNING = False
+
+
+@contextlib.contextmanager
+def _sync_lock() -> Iterator[None]:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd = open(LOCK_PATH, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+        finally:
+            fd.close()
+
+
+@contextlib.contextmanager
+def _write_tx(conn: sqlite3.Connection) -> Iterator[None]:
+    started = False
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        started = True
+    try:
+        yield
+        if started and conn.in_transaction:
+            conn.execute("COMMIT")
+    except Exception:
+        if started and conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
+
+
+def load_config() -> dict[str, Any]:
+    global _CONFIG_CORRUPT
+    cfg = dict(DEFAULT_CONFIG)
+    _CONFIG_CORRUPT = False
+    if CONFIG_PATH.is_file():
+        try:
+            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+            else:
+                _CONFIG_CORRUPT = True
+                _warn_once("config_invalid", f"invalid config format at {CONFIG_PATH} (expected JSON object)")
+        except Exception as exc:
+            _CONFIG_CORRUPT = True
+            _warn_once("config_invalid", f"failed to parse {CONFIG_PATH}: {exc}")
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    if CONFIG_PATH.is_file():
+        corrupt = _CONFIG_CORRUPT
+        if not corrupt:
+            try:
+                raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    corrupt = True
+            except Exception:
+                corrupt = True
+        if corrupt:
+            raise RuntimeError(f"Refusing to overwrite corrupted config file: {CONFIG_PATH}")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
+
+
+def _migrate_watermarks_if_needed(conn: sqlite3.Connection) -> None:
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(watermarks)").fetchall()]
+    if not cols or "account" not in cols:
+        return
+    with _sync_lock():
+        # Re-check after acquiring lock in case another process already migrated.
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(watermarks)").fetchall()]
+        if not cols or "account" not in cols:
+            return
+        with _write_tx(conn):
+            conn.execute(
+                """
+                CREATE TABLE watermarks_new (
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (provider, model)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO watermarks_new (
+                    provider, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens
+                )
+                SELECT
+                    provider,
+                    model,
+                    MAX(input_tokens),
+                    MAX(output_tokens),
+                    MAX(cache_read_tokens),
+                    MAX(cache_creation_tokens)
+                FROM watermarks
+                GROUP BY provider, model
+                """
+            )
+            conn.execute("DROP TABLE watermarks")
+            conn.execute("ALTER TABLE watermarks_new RENAME TO watermarks")
+
+
+def _seed_account_limits_if_empty(conn: sqlite3.Connection) -> None:
+    count = conn.execute("SELECT COUNT(*) FROM account_limits").fetchone()[0]
+    if count > 0:
+        return
+    with _sync_lock():
+        count = conn.execute("SELECT COUNT(*) FROM account_limits").fetchone()[0]
+        if count > 0:
+            return
+        with _write_tx(conn):
+            # Seed from latest quota_snapshots per (provider, account, label)
+            snap_rows = conn.execute(
+                """
+                SELECT q.provider, q.account, q.label, q.percent, q.resets_at, q.ts
+                FROM quota_snapshots q
+                INNER JOIN (
+                    SELECT provider, account, label, MAX(id) AS max_id
+                    FROM quota_snapshots
+                    GROUP BY provider, account, label
+                ) latest ON latest.max_id = q.id
+                ORDER BY q.provider, q.account, q.label
+                """
+            ).fetchall()
+            grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            max_ts_map: dict[tuple[str, str], int] = {}
+            for r in snap_rows:
+                key = (str(r["provider"]), str(r["account"]))
+                grouped.setdefault(key, []).append({
+                    "label": str(r["label"]),
+                    "percent": float(r["percent"]),
+                    "resetsAt": str(r["resets_at"] or ""),
+                })
+                max_ts_map[key] = max(max_ts_map.get(key, 0), int(r["ts"] or 0))
+
+            for (pid, acct), lims in grouped.items():
+                if pid == "agy":
+                    canonical = [l for l in lims if l["label"] in ("Session (5-hour)", "Weekly (7-day)")]
+                    if canonical:
+                        lims = canonical
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO account_limits (provider, account, limits_json, updated_ts)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (pid, acct, json.dumps(lims), max_ts_map.get((pid, acct), int(time.time()))),
+                )
+
+            # Also seed any provider_meta limits not present in quota_snapshots
+            pm_rows = conn.execute(
+                "SELECT provider, active_account, limits_json FROM provider_meta"
+            ).fetchall()
+            now_ts = int(time.time())
+            for r in pm_rows:
+                try:
+                    lims = json.loads(r["limits_json"] or "[]")
+                except Exception:
+                    lims = []
+                if isinstance(lims, list) and lims:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO account_limits (provider, account, limits_json, updated_ts)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (str(r["provider"]), str(r["active_account"] or "default"), json.dumps(lims), now_ts),
+                    )
+
+
+def get_db() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            date TEXT NOT NULL,
+            hour INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            model TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
+        CREATE INDEX IF NOT EXISTS idx_samples_date ON samples(date);
+        CREATE INDEX IF NOT EXISTS idx_samples_prov_acct_ts ON samples(provider, account, ts);
+
+        CREATE TABLE IF NOT EXISTS daily_totals (
+            date TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            model TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (date, provider, account, model)
+        );
+        CREATE INDEX IF NOT EXISTS idx_daily_date ON daily_totals(date);
+        CREATE INDEX IF NOT EXISTS idx_daily_provider ON daily_totals(provider, account);
+
+        CREATE TABLE IF NOT EXISTS watermarks (
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (provider, model)
+        );
+
+        CREATE TABLE IF NOT EXISTS account_limits (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            limits_json TEXT NOT NULL DEFAULT '[]',
+            updated_ts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (provider, account)
+        );
+
+        CREATE TABLE IF NOT EXISTS provider_meta (
+            provider TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            tier TEXT NOT NULL DEFAULT '',
+            active_account TEXT NOT NULL DEFAULT 'default',
+            balance_remaining REAL,
+            balance_funded REAL,
+            balance_spent REAL,
+            currency TEXT DEFAULT 'USD',
+            limits_json TEXT DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS quota_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            label TEXT NOT NULL,
+            percent REAL NOT NULL,
+            resets_at TEXT NOT NULL DEFAULT '',
+            cum_tokens INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_quota_lookup ON quota_snapshots(provider, account, label, ts);
+
+        CREATE TABLE IF NOT EXISTS meta_kv (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
+        """
+    )
+    try:
+        conn.execute("ALTER TABLE quota_snapshots ADD COLUMN seen_ts INTEGER")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    try:
+        conn.execute("ALTER TABLE account_limits ADD COLUMN tier TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    _migrate_watermarks_if_needed(conn)
+    _seed_account_limits_if_empty(conn)
+    return conn
+
+
+def _decode_jwt_email(token: str) -> str | None:
+    try:
+        parts = token.split(".")
+        if len(parts) < 2:
+            return None
+        payload = parts[1]
+        payload += "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+        for k in ("email", "preferred_username", "sub"):
+            val = data.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _read_agy_keyring_email() -> str | None:
+    oauth_file = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    try:
+        if oauth_file.is_file():
+            data = json.loads(oauth_file.read_text(encoding="utf-8"))
+            email = data.get("id_token_email")
+            if isinstance(email, str) and email.strip():
+                return email.strip()
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            email = data.get("id_token_email")
+            if isinstance(email, str) and email.strip():
+                return email.strip()
+    except Exception:
+        pass
+    return None
+
+
+def detect_active_account(provider: str, cfg: dict[str, Any], conn: sqlite3.Connection | None = None) -> str:
+    aliases = cfg.get("account_aliases") or {}
+    raw_acct = "default"
+
+    if provider in ("antigravity", "agy"):
+        kr_email = _read_agy_keyring_email()
+        if kr_email:
+            raw_acct = kr_email
+        else:
+            _warn_once("agy_keyring", "keyring lookup failed for agy; checking fallback account")
+            prev_acct: str | None = None
+            if conn is not None:
+                try:
+                    row = conn.execute(
+                        "SELECT active_account FROM provider_meta WHERE provider = ?",
+                        (provider,),
+                    ).fetchone()
+                    if row and row["active_account"] and row["active_account"] != "default":
+                        prev_acct = str(row["active_account"])
+                except Exception:
+                    prev_acct = None
+            if prev_acct:
+                return prev_acct
+            ga = HOME / ".gemini" / "google_accounts.json"
+            if ga.is_file():
+                try:
+                    data = json.loads(ga.read_text(encoding="utf-8"))
+                    active = data.get("active")
+                    if isinstance(active, str) and active.strip():
+                        raw_acct = active.strip()
+                except Exception:
+                    pass
+    elif provider == "codex":
+        auth = HOME / ".codex" / "auth.json"
+        if auth.is_file():
+            try:
+                data = json.loads(auth.read_text(encoding="utf-8"))
+                tokens = data.get("tokens") or {}
+                id_tok = tokens.get("id_token")
+                email = _decode_jwt_email(id_tok) if isinstance(id_tok, str) else None
+                if email:
+                    raw_acct = email
+                elif isinstance(tokens.get("account_id"), str) and tokens["account_id"]:
+                    raw_acct = f"acct-{tokens['account_id'][:8]}"
+                else:
+                    raw_acct = "Plus"
+            except Exception:
+                raw_acct = "Plus"
+    elif provider == "openrouter":
+        raw_acct = "Prepaid"
+
+    return str(aliases.get(f"{provider}:{raw_acct}", aliases.get(raw_acct, raw_acct)))
+
+
+def maybe_refresh_agy(force: bool = False) -> None:
+    global _LAST_AGY_REFRESH
+    now = time.time()
+    if not force and (now - _LAST_AGY_REFRESH) < 120.0:
+        return
+    _LAST_AGY_REFRESH = now
+    try:
+        subprocess.run(
+            ["omarchy", "agent", "usage", "update", "agy"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def refresh_codex() -> None:
+    try:
+        subprocess.run(
+            ["omarchy", "agent", "usage", "update", "codex"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _latest_limits_glob(pattern: str) -> tuple[list[dict[str, Any]], int]:
+    best: list[dict[str, Any]] = []
+    best_ts = -1
+    if not AGENT_CACHE_DIR.is_dir():
+        return best, best_ts
+    for lp in AGENT_CACHE_DIR.glob(pattern):
+        try:
+            d = json.loads(lp.read_text(encoding="utf-8"))
+            lims = d.get("limits")
+            if not isinstance(lims, list) or not lims:
+                continue
+            ts = int(d.get("fetchedAtMs") or 0)
+            if ts <= 0:
+                ts = int(lp.stat().st_mtime * 1000)
+            if ts > best_ts:
+                best_ts = ts
+                best = lims
+        except Exception:
+            continue
+    return best, best_ts
+
+
+def _latest_codex_session_limits() -> tuple[list[dict[str, Any]], int]:
+    """Read the freshest rate_limits from native Codex session logs (~/.codex/sessions/)."""
+    sessions_root = Path.home() / ".codex" / "sessions"
+    if not sessions_root.is_dir():
+        return [], -1
+
+    # Collect up to the 8 most recently modified rollout JSONL files from the latest date dirs.
+    candidates: list[tuple[float, Path]] = []
+    try:
+        year_dirs = sorted((p for p in sessions_root.iterdir() if p.is_dir()), reverse=True)[:2]
+        for ydir in year_dirs:
+            month_dirs = sorted((p for p in ydir.iterdir() if p.is_dir()), reverse=True)[:2]
+            for mdir in month_dirs:
+                day_dirs = sorted((p for p in mdir.iterdir() if p.is_dir()), reverse=True)[:3]
+                for ddir in day_dirs:
+                    for jf in ddir.glob("*.jsonl"):
+                        try:
+                            candidates.append((jf.stat().st_mtime, jf))
+                        except OSError:
+                            continue
+    except OSError:
+        return [], -1
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    best_lims: list[dict[str, Any]] = []
+    best_ts = -1
+
+    for mtime, jf in candidates[:8]:
+        try:
+            size = jf.stat().st_size
+            read_bytes = min(size, 262_144)
+            with jf.open("rb") as fh:
+                if size > read_bytes:
+                    fh.seek(size - read_bytes)
+                chunk = fh.read().decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        for line in reversed(chunk.splitlines()):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            payload = ev.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            rl = payload.get("rate_limits")
+            if not isinstance(rl, dict):
+                continue
+            if rl.get("limit_id") not in (None, "codex"):
+                continue
+
+            ts_sec = _parse_iso_timestamp(ev.get("timestamp"))
+            ts_ms = int(ts_sec * 1000) if ts_sec > 0 else int(mtime * 1000)
+            if ts_ms <= best_ts:
+                break
+
+            lims: list[dict[str, Any]] = []
+            for key, default_label in (("primary", "5h window"), ("secondary", "Weekly (7-day)")):
+                bucket = rl.get(key)
+                if not isinstance(bucket, dict) or bucket.get("used_percent") is None:
+                    continue
+                try:
+                    pct = round(float(bucket["used_percent"]) / 100.0, 4)
+                except (TypeError, ValueError):
+                    continue
+                win_min = bucket.get("window_minutes")
+                if win_min == 300:
+                    label = "5h window"
+                elif win_min == 10080:
+                    label = "Weekly (7-day)"
+                elif isinstance(win_min, (int, float)) and win_min > 0:
+                    label = f"{int(win_min // 60)}h window" if win_min < 1440 else f"{int(win_min // 1440)}d window"
+                else:
+                    label = default_label
+                entry: dict[str, Any] = {"label": label, "percent": pct}
+                ra = bucket.get("resets_at")
+                if isinstance(ra, (int, float)) and ra > 0:
+                    entry["resetsAt"] = dt.datetime.fromtimestamp(float(ra), tz=dt.timezone.utc).isoformat()
+                lims.append(entry)
+
+            if lims:
+                best_ts = ts_ms
+                best_lims = lims
+            break
+
+    return best_lims, best_ts
+
+
+def _read_codex_limits_with_ts() -> tuple[list[dict[str, Any]], int]:
+    cache_lims, cache_ts = _latest_limits_glob("codex-limits-*.json")
+    sess_lims, sess_ts = _latest_codex_session_limits()
+    if sess_lims and sess_ts >= cache_ts:
+        return sess_lims, sess_ts
+    return cache_lims, cache_ts
+
+
+def read_limits_for_provider(pid: str, switch_ms: int = 0) -> list[dict[str, Any]]:
+    if pid == "agy":
+        # Prefer antigravity-limits.json when fresh (<= 30 min) and generated at or after
+        # the last detected agy account switch, even if omarchy touched agy-limits-* later.
+        # If an account switch happened after antigravity-limits.json was written, fall back
+        # to agy-limits-* to avoid cross-account contamination.
+        ag_lims: list[dict[str, Any]] = []
+        ag_ts = -1
+        p = AGENT_CACHE_DIR / "antigravity-limits.json"
+        if p.is_file():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(d.get("limits"), list) and d["limits"]:
+                    ag_lims = d["limits"]
+                    ag_ts = int(d.get("fetchedAtMs") or 0)
+                    if ag_ts <= 0:
+                        ag_ts = int(p.stat().st_mtime * 1000)
+            except Exception:
+                pass
+        agy_lims, agy_ts = _latest_limits_glob("agy-limits-*.json")
+        now_ms = int(time.time() * 1000)
+        ag_fresh = bool(ag_lims and (now_ms - ag_ts) <= 30 * 60 * 1000 and ag_ts >= switch_ms)
+        agy_fresh = bool(agy_lims and agy_ts >= switch_ms)
+        if ag_fresh:
+            return ag_lims
+        if agy_fresh:
+            return agy_lims
+        return []
+    if pid == "codex":
+        return _read_codex_limits_with_ts()[0]
+    return []
+
+
+def read_usage_files() -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if USAGE_DIR.is_dir():
+        for p in sorted(USAGE_DIR.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                pid = str(data.get("id") or p.stem)
+                out[pid] = data
+            except Exception:
+                continue
+
+    if "agy" not in out and AGENT_CACHE_DIR.is_dir():
+        best_scan: dict[str, Any] | None = None
+        best_ts = -1
+        for sp in AGENT_CACHE_DIR.glob("agy-scan-*.json"):
+            try:
+                sd = json.loads(sp.read_text(encoding="utf-8"))
+                ts = int(sd.get("scannedAtMs") or 0)
+                if isinstance(sd.get("stats"), dict) and ts > best_ts:
+                    best_ts = ts
+                    best_scan = sd["stats"]
+            except Exception:
+                continue
+        if best_scan:
+            out["agy"] = {
+                "id": "agy",
+                "name": "Antigravity (AGY)",
+                "tierLabel": "Pro",
+                "recentDays": best_scan.get("recentDays") or [],
+                "modelUsage": best_scan.get("modelUsage") or {},
+                "todayTotalTokens": best_scan.get("todayTotalTokens") or 0,
+                "todayTokensByModel": best_scan.get("todayTokensByModel") or {},
+                "limits": read_limits_for_provider("agy"),
+            }
+
+    if "agy" in out:
+        rich_lims = read_limits_for_provider("agy")
+        if rich_lims:
+            out["agy"]["limits"] = rich_lims
+    if "codex" in out:
+        codex_lims, codex_ts = _read_codex_limits_with_ts()
+        cur_ts = int(out["codex"].get("limitsFetchedAt") or 0)
+        if cur_ts <= 0:
+            cur_ts = int(_parse_iso_timestamp(out["codex"].get("updatedAt")) * 1000)
+        if codex_lims and (not out["codex"].get("limits") or codex_ts > cur_ts):
+            out["codex"]["limits"] = codex_lims
+            out["codex"]["limitsFetchedAt"] = codex_ts
+            out["codex"]["limitsStale"] = False
+
+    if "agy" in out and "antigravity" in out:
+        if out["agy"].get("modelUsage"):
+            out.pop("antigravity", None)
+    return out
+
+
+def _upsert_daily(
+    conn: sqlite3.Connection,
+    date_str: str,
+    provider: str,
+    account: str,
+    model: str,
+    inp: int,
+    outp: int,
+    cread: int,
+    ccreate: int,
+    total_override: int | None = None,
+) -> None:
+    tot = total_override if total_override is not None else (inp + outp + cread + ccreate)
+    if tot <= 0 and inp <= 0 and outp <= 0 and cread <= 0 and ccreate <= 0:
+        return
+    conn.execute(
+        """
+        INSERT INTO daily_totals (
+            date, provider, account, model,
+            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(date, provider, account, model) DO UPDATE SET
+            input_tokens = daily_totals.input_tokens + excluded.input_tokens,
+            output_tokens = daily_totals.output_tokens + excluded.output_tokens,
+            cache_read_tokens = daily_totals.cache_read_tokens + excluded.cache_read_tokens,
+            cache_creation_tokens = daily_totals.cache_creation_tokens + excluded.cache_creation_tokens,
+            total_tokens = daily_totals.total_tokens + excluded.total_tokens
+        """,
+        (date_str, provider, account, model, inp, outp, cread, ccreate, tot),
+    )
+
+
+def _split_by_model_ratio(total_tok: int, mv: dict[str, Any] | None) -> tuple[int, int, int, int]:
+    if not isinstance(mv, dict) or total_tok <= 0:
+        return 0, total_tok, 0, 0
+    mi = int(mv.get("inputTokens") or 0)
+    mo = int(mv.get("outputTokens") or 0)
+    mcr = int(mv.get("cacheReadInputTokens") or 0)
+    mcc = int(mv.get("cacheCreationInputTokens") or 0)
+    msum = mi + mo + mcr + mcc
+    if msum <= 0:
+        return 0, total_tok, 0, 0
+    weights = (mi, mo, mcr, mcc)
+    shares = [divmod(total_tok * weight, msum) for weight in weights]
+    counts = [share for share, _ in shares]
+    remainder = total_tok - sum(counts)
+    for index in sorted(range(4), key=lambda i: shares[i][1], reverse=True)[:remainder]:
+        counts[index] += 1
+    return tuple(counts)
+
+
+def _agg_model_usage(mu: dict[str, Any]) -> dict[str, int]:
+    return {
+        "inputTokens": sum(int(v.get("inputTokens") or 0) for v in mu.values() if isinstance(v, dict)),
+        "outputTokens": sum(int(v.get("outputTokens") or 0) for v in mu.values() if isinstance(v, dict)),
+        "cacheReadInputTokens": sum(int(v.get("cacheReadInputTokens") or 0) for v in mu.values() if isinstance(v, dict)),
+        "cacheCreationInputTokens": sum(int(v.get("cacheCreationInputTokens") or 0) for v in mu.values() if isinstance(v, dict)),
+    }
+
+
+def _parse_history_ts(raw_val: Any) -> int:
+    if isinstance(raw_val, (int, float)):
+        raw_ts = int(raw_val)
+    elif isinstance(raw_val, str) and raw_val.strip():
+        s = raw_val.strip()
+        try:
+            raw_ts = int(float(s))
+        except ValueError:
+            parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            raw_ts = int(parsed.timestamp())
+    else:
+        return 0
+    if raw_ts > 1e12:
+        raw_ts //= 1000
+    return raw_ts
+
+
+def _seed_today_agy_samples(
+    conn: sqlite3.Connection,
+    acct: str,
+    today_s: str,
+    today_by_model: dict[str, Any],
+    mu: dict[str, Any] | None = None,
+) -> None:
+    """Distribute today's AGY tokens across today's active timestamps from history.jsonl."""
+    hist_path = AGY_DIR / "history.jsonl"
+    today_start = int(dt.datetime.strptime(today_s, "%Y-%m-%d").timestamp())
+    ts_list: list[int] = []
+    if hist_path.is_file():
+        try:
+            lines = hist_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            lines = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                d = json.loads(line)
+                raw_ts = _parse_history_ts(d.get("timestamp"))
+                if raw_ts >= today_start:
+                    ts_list.append(raw_ts)
+            except Exception:
+                continue
+    if not ts_list:
+        ts_list = [int(time.time())]
+
+    total_today = sum(int(v or 0) for v in today_by_model.values())
+    if total_today <= 0:
+        return
+    # Group timestamps into 5-min buckets
+    buckets: dict[int, int] = {}
+    for t in ts_list:
+        bt = (t // 300) * 300
+        buckets[bt] = buckets.get(bt, 0) + 1
+    total_hits = sum(buckets.values())
+    top_model = max(today_by_model.items(), key=lambda kv: int(kv[1] or 0))[0]
+    mu_map = mu if isinstance(mu, dict) else {}
+    ratio_mv = mu_map.get(top_model) or _agg_model_usage(mu_map)
+
+    assigned = 0
+    items = sorted(buckets.items())
+    for idx, (bt, hits) in enumerate(items):
+        if idx == len(items) - 1:
+            part = max(0, total_today - assigned)
+        else:
+            part = int(round(total_today * (hits / total_hits)))
+            assigned += part
+        if part > 0:
+            si, so, scr, scc = _split_by_model_ratio(part, ratio_mv)
+            hr = dt.datetime.fromtimestamp(bt).hour
+            conn.execute(
+                """
+                INSERT INTO samples (
+                    ts, date, hour, provider, account, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens
+                ) VALUES (?, ?, ?, 'agy', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (bt, today_s, hr, acct, str(top_model), si, so, scr, scc, part),
+            )
+
+
+def _seed_provider_initial(
+    conn: sqlite3.Connection,
+    pid: str,
+    acct: str,
+    data: dict[str, Any],
+    today_s: str,
+    codex_daily_sum: int = 0,
+) -> None:
+    mu = data.get("modelUsage") or {}
+    cum_total = 0
+    for mname, mv in mu.items():
+        if not isinstance(mv, dict):
+            continue
+        inp = int(mv.get("inputTokens") or 0)
+        outp = int(mv.get("outputTokens") or 0)
+        cread = int(mv.get("cacheReadInputTokens") or 0)
+        ccreate = int(mv.get("cacheCreationInputTokens") or 0)
+        cum_total += inp + outp + cread + ccreate
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO watermarks (
+                provider, model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (pid, str(mname), inp, outp, cread, ccreate),
+        )
+
+    agg_mv = _agg_model_usage(mu)
+
+    if pid == "codex" and codex_daily_sum > 0:
+        rem = cum_total - codex_daily_sum
+        if rem > 0:
+            si, so, scr, scc = _split_by_model_ratio(rem, agg_mv)
+            _upsert_daily(conn, "prior", pid, acct, "historical", si, so, scr, scc, rem)
+        return
+
+    recent_sum = 0
+    today_by_model = data.get("todayTokensByModel") or {}
+    for rday in data.get("recentDays") or []:
+        if not isinstance(rday, dict):
+            continue
+        dstr = str(rday.get("date") or "")
+        tok = int(rday.get("messageCount") or 0)
+        if not dstr or tok <= 0:
+            continue
+        if dstr == today_s and isinstance(today_by_model, dict) and sum(int(v or 0) for v in today_by_model.values()) > 0:
+            m_sum = 0
+            for mname, mtok in today_by_model.items():
+                mt = int(mtok or 0)
+                if mt > 0:
+                    si, so, scr, scc = _split_by_model_ratio(mt, mu.get(mname) or agg_mv)
+                    _upsert_daily(conn, dstr, pid, acct, str(mname), si, so, scr, scc, mt)
+                    m_sum += mt
+            if tok > m_sum:
+                si, so, scr, scc = _split_by_model_ratio(tok - m_sum, agg_mv)
+                _upsert_daily(conn, dstr, pid, acct, "daily-aggregate", si, so, scr, scc, tok - m_sum)
+            if pid == "agy":
+                _seed_today_agy_samples(conn, acct, today_s, today_by_model, mu)
+            recent_sum += tok
+        else:
+            si, so, scr, scc = _split_by_model_ratio(tok, agg_mv)
+            _upsert_daily(conn, dstr, pid, acct, "daily-aggregate", si, so, scr, scc, tok)
+            recent_sum += tok
+
+    rem = cum_total - recent_sum
+    if rem > 0:
+        si, so, scr, scc = _split_by_model_ratio(rem, agg_mv)
+        _upsert_daily(conn, "prior", pid, acct, "historical", si, so, scr, scc, rem)
+
+
+def backfill_if_needed(conn: sqlite3.Connection, usage_map: dict[str, dict[str, Any]], cfg: dict[str, Any]) -> None:
+    row = conn.execute("SELECT v FROM meta_kv WHERE k = 'backfilled_v2'").fetchone()
+    if row is not None:
+        return
+
+    codex_acct = detect_active_account("codex", cfg, conn)
+    codex_daily_sum = 0
+    if AGENT_CACHE_DIR.is_dir():
+        for rp in sorted(AGENT_CACHE_DIR.glob("codex-rollouts-*.json")):
+            try:
+                rd = json.loads(rp.read_text(encoding="utf-8"))
+                files = rd.get("files") or {}
+                for fentry in files.values():
+                    if not isinstance(fentry, dict):
+                        continue
+                    days = fentry.get("days") or {}
+                    for day_str, day_data in days.items():
+                        if not isinstance(day_data, dict):
+                            continue
+                        models = day_data.get("models")
+                        if isinstance(models, dict):
+                            for mname, mvals in models.items():
+                                if not isinstance(mvals, dict):
+                                    continue
+                                inp = int(mvals.get("inputTokens") or mvals.get("input_tokens") or 0)
+                                outp = int(mvals.get("outputTokens") or mvals.get("output_tokens") or 0)
+                                cread = int(mvals.get("cacheReadInputTokens") or mvals.get("cache_read_input_tokens") or 0)
+                                ccreate = int(mvals.get("cacheCreationInputTokens") or mvals.get("cache_creation_input_tokens") or 0)
+                                t = inp + outp + cread + ccreate
+                                if t > 0:
+                                    _upsert_daily(conn, day_str, "codex", codex_acct, str(mname), inp, outp, cread, ccreate)
+                                    codex_daily_sum += t
+                        elif any(isinstance(v, list) for v in day_data.values()):
+                            for mname, arr in day_data.items():
+                                if not isinstance(arr, list) or len(arr) < 4:
+                                    continue
+                                inp = int(arr[0] or 0)
+                                outp = int(arr[1] or 0)
+                                cread = int(arr[2] or 0)
+                                ccreate = int(arr[3] or 0)
+                                t = inp + outp + cread + ccreate
+                                if t > 0:
+                                    _upsert_daily(conn, day_str, "codex", codex_acct, str(mname), inp, outp, cread, ccreate)
+                                    codex_daily_sum += t
+            except Exception:
+                continue
+
+    today_s = dt.date.today().strftime("%Y-%m-%d")
+    for pid, data in usage_map.items():
+        acct = detect_active_account(pid, cfg, conn)
+        _seed_provider_initial(
+            conn,
+            pid,
+            acct,
+            data,
+            today_s,
+            codex_daily_sum=codex_daily_sum if pid == "codex" else 0,
+        )
+
+    conn.execute("INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('backfilled_v2', ?)", (dt.datetime.now().isoformat(),))
+
+
+def _normalize_model_name(name: str) -> str:
+    key = re.sub(r"[\s_]+", "-", re.sub(r"[()]", " ", name).strip().lower())
+    return re.sub(r"-+", "-", key).strip("-")
+
+
+def _apply_account_alias(provider: str, raw_acct: str, cfg: dict[str, Any]) -> str:
+    aliases = cfg.get("account_aliases") or {}
+    return str(aliases.get(f"{provider}:{raw_acct}", aliases.get(raw_acct, raw_acct)))
+
+
+_MODEL_SELECTION_RE = re.compile(
+    r"<USER_SETTINGS_CHANGE>\s*The user changed setting `Model Selection` (?:from [^\n]*? )?to ([^\n]+?)\.(?:\s|$|<)"
+)
+
+
+def _scan_agy_transcripts(
+    cfg: dict[str, Any],
+    fallback_acct: str = "default",
+) -> dict[tuple[str, str, str], list[int]]:
+    brain_dir = AGY_DIR / "brain"
+    log_dir = AGY_DIR / "log"
+    summaries_db = AGY_DIR / "conversation_summaries.db"
+    if not brain_dir.is_dir():
+        return {}
+
+    fallback = fallback_acct or "default"
+
+    email_re = re.compile(
+        r"^[IWEF](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d+)\s+\d+\s+[^\]]+\]\s+applyAuthResult: email=([^,\s]+)"
+    )
+    time_pattern = re.compile(r"cli-(\d{4})(\d{2})(\d{2})_(\d{6})\.log$")
+    created_re = re.compile(
+        r"^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]]+\]\s+Created conversation ([a-f0-9-]+)"
+    )
+    stream_re = re.compile(
+        r"^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+[^\]]+\]\s+(?:Streaming conversation|Starting conversation update stream for|Sending user message to conversation) ([a-f0-9-]+)"
+    )
+
+    auth_timeline: list[tuple[dt.datetime, int, str]] = []
+    conv_to_email: dict[str, str] = {}
+    seq = 0
+
+    if log_dir.is_dir():
+        for log_file in sorted(log_dir.glob("cli-*.log")):
+            m_time = time_pattern.search(log_file.name)
+            if not m_time:
+                continue
+            try:
+                file_year = int(m_time.group(1))
+                file_month = int(m_time.group(2))
+            except Exception:
+                continue
+
+            cur_email: str | None = None
+            try:
+                with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        em = email_re.match(line)
+                        if em:
+                            try:
+                                line_month = int(em.group(1))
+                                line_day = int(em.group(2))
+                                line_hour = int(em.group(3))
+                                line_min = int(em.group(4))
+                                line_sec = int(em.group(5))
+                                line_usec = int(em.group(6)[:6].ljust(6, "0"))
+                                line_year = file_year + 1 if (file_month == 12 and line_month == 1) else file_year
+                                t_utc = dt.datetime(
+                                    line_year, line_month, line_day,
+                                    line_hour, line_min, line_sec, line_usec,
+                                ).astimezone(dt.timezone.utc)
+                            except Exception:
+                                continue
+                            cur_email = _apply_account_alias("agy", em.group(7).strip(), cfg)
+                            auth_timeline.append((t_utc, seq, cur_email))
+                            seq += 1
+                            continue
+                        if cur_email:
+                            cm = created_re.match(line)
+                            if cm:
+                                conv_to_email[cm.group(1)] = cur_email
+                                continue
+                            sm = stream_re.match(line)
+                            if sm and sm.group(1) not in conv_to_email:
+                                conv_to_email[sm.group(1)] = cur_email
+            except Exception:
+                pass
+    auth_timeline.sort(key=lambda item: (item[0], item[1]))
+
+    conv_mtime: dict[str, dt.datetime] = {}
+    parents: dict[str, str] = {}
+    if summaries_db.is_file():
+        try:
+            s_conn = sqlite3.connect(summaries_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+            try:
+                rows = s_conn.execute(
+                    "SELECT conversation_id, parent_conversation_id, last_modified_time FROM conversation_summaries"
+                ).fetchall()
+                for cid, parent, mtime in rows:
+                    if parent:
+                        parents[str(cid)] = str(parent)
+                    if mtime:
+                        try:
+                            parsed = dt.datetime.fromisoformat(str(mtime).replace("Z", "+00:00"))
+                            if parsed.tzinfo is None:
+                                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                            conv_mtime[str(cid)] = parsed.astimezone(dt.timezone.utc)
+                        except Exception:
+                            pass
+            finally:
+                s_conn.close()
+        except Exception:
+            pass
+
+    changed = True
+    while changed:
+        changed = False
+        for cid, parent in list(parents.items()):
+            if cid not in conv_to_email and parent in conv_to_email:
+                conv_to_email[cid] = conv_to_email[parent]
+                changed = True
+
+    def get_email_for_time(dt_val: dt.datetime | None) -> str:
+        if not dt_val:
+            return fallback
+        cur = fallback
+        for t, _s, e in auth_timeline:
+            if t <= dt_val:
+                cur = e
+            else:
+                break
+        return cur
+
+    for cid, m_dt in conv_mtime.items():
+        if cid not in conv_to_email:
+            conv_to_email[cid] = get_email_for_time(m_dt)
+
+    def _extract_step_tokens(step: dict[str, Any]) -> tuple[int, int, int, int] | None:
+        usage = step.get("usage")
+        sources = ([usage] if isinstance(usage, dict) else []) + [step]
+        for s in sources:
+            if not isinstance(s, dict):
+                continue
+            if "prompt_token_count" in s or "candidates_token_count" in s:
+                p = int(s.get("prompt_token_count") or 0)
+                c = min(p, int(s.get("cached_content_token_count") or 0))
+                o = int(s.get("candidates_token_count") or 0) + int(s.get("thoughts_token_count") or 0)
+                return max(0, p - c), max(0, o), max(0, c), 0
+            if any(k in s for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")):
+                return (
+                    int(s.get("input_tokens") or 0),
+                    int(s.get("output_tokens") or 0),
+                    int(s.get("cache_read_tokens") or 0),
+                    int(s.get("cache_write_tokens") or 0),
+                )
+        return None
+
+    def _extract_step_model(step: dict[str, Any]) -> str:
+        for field in ("model", "model_name", "model_id"):
+            val = step.get(field)
+            if isinstance(val, str) and val.strip():
+                mk = _normalize_model_name(val)
+                if mk:
+                    return mk
+        content = step.get("content")
+        if isinstance(content, str) and "<USER_SETTINGS_CHANGE>" in content and "Model Selection" in content:
+            m = _MODEL_SELECTION_RE.search(content)
+            if m:
+                return _normalize_model_name(m.group(1))
+        return ""
+
+    daily_breakdown: dict[tuple[str, str, str], list[int]] = {}
+
+    for tpath in brain_dir.glob("*/.system_generated/logs/transcript.jsonl"):
+        cid = tpath.parent.parent.parent.name
+        email = conv_to_email.get(cid)
+        if not email:
+            m_dt = conv_mtime.get(cid)
+            email = get_email_for_time(m_dt)
+
+        current_model = ""
+        try:
+            with open(tpath, "r", encoding="utf-8", errors="strict") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        step = json.loads(line)
+                        if not isinstance(step, dict):
+                            continue
+                        m = _extract_step_model(step)
+                        if m:
+                            current_model = m
+                        toks = _extract_step_tokens(step)
+                        if toks and any(toks):
+                            m_name = current_model or "unknown"
+                            ca = step.get("created_at") or step.get("timestamp")
+                            raw_day = None
+                            if ca:
+                                try:
+                                    if isinstance(ca, (int, float)):
+                                        raw_day = dt.datetime.fromtimestamp(
+                                            ca / 1000 if ca > 1e12 else ca, dt.timezone.utc
+                                        ).astimezone().strftime("%Y-%m-%d")
+                                    else:
+                                        raw_day = dt.datetime.fromisoformat(
+                                            str(ca).replace("Z", "+00:00")
+                                        ).astimezone().strftime("%Y-%m-%d")
+                                except Exception:
+                                    pass
+                            if not raw_day:
+                                m_dt = conv_mtime.get(cid)
+                                raw_day = m_dt.astimezone().strftime("%Y-%m-%d") if m_dt else "prior"
+
+                            k = (raw_day, email, m_name)
+                            if k not in daily_breakdown:
+                                daily_breakdown[k] = [0, 0, 0, 0, 0]
+                            daily_breakdown[k][0] += toks[0]
+                            daily_breakdown[k][1] += toks[1]
+                            daily_breakdown[k][2] += toks[2]
+                            daily_breakdown[k][3] += toks[3]
+                            daily_breakdown[k][4] += sum(toks)
+                    except Exception as exc:
+                        raise AGYBackfillIncomplete("AGY transcript scan incomplete; backfill cancelled") from exc
+        except (OSError, UnicodeError) as exc:
+            raise AGYBackfillIncomplete("AGY transcript scan incomplete; backfill cancelled") from exc
+
+    return daily_breakdown
+
+
+def _apply_agy_transcripts_backfill(
+    conn: sqlite3.Connection,
+    daily_breakdown: dict[tuple[str, str, str], list[int]],
+) -> bool:
+    applied = False
+    if not daily_breakdown:
+        # An empty scan is not evidence that history was imported successfully.
+        return False
+    if daily_breakdown:
+        # Never replace existing days with a smaller or missing scan result.
+        # A truncated corpus cannot establish that earlier usage disappeared.
+        scanned_by_day: dict[str, int] = {}
+        for (day, _, _), values in daily_breakdown.items():
+            scanned_by_day[day] = scanned_by_day.get(day, 0) + values[4]
+        previous = conn.execute(
+            "SELECT date, SUM(total_tokens) FROM daily_totals WHERE provider='agy' GROUP BY date"
+        ).fetchall()
+        for day, total in previous:
+            if day == "prior" and day not in scanned_by_day:
+                continue
+            if scanned_by_day.get(day, 0) < int(total or 0):
+                raise AGYBackfillIncomplete("AGY transcript scan does not cover existing history; backfill cancelled")
+        conn.execute("DELETE FROM daily_totals WHERE provider = 'agy' AND date != 'prior'")
+        if any(d_str == "prior" for (d_str, _, _) in daily_breakdown):
+            conn.execute("DELETE FROM daily_totals WHERE provider = 'agy' AND date = 'prior'")
+        for (d_str, email, m_name), (inp, outp, cread, ccreate, tot) in daily_breakdown.items():
+            _upsert_daily(conn, d_str, "agy", email, m_name, inp, outp, cread, ccreate, total_override=tot)
+        applied = True
+    conn.execute(
+        "INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('backfilled_agy_transcripts_v1', ?)",
+        (dt.datetime.now().isoformat(),),
+    )
+    return applied
+
+
+def backfill_agy_transcripts(conn: sqlite3.Connection, cfg: dict[str, Any] | None = None) -> bool:
+    if cfg is None:
+        cfg = load_config()
+    fallback_acct = detect_active_account("agy", cfg, conn) or "default"
+    daily_breakdown = _scan_agy_transcripts(cfg, fallback_acct=fallback_acct)
+    return _apply_agy_transcripts_backfill(conn, daily_breakdown)
+
+
+def backfill_agy_transcripts_if_needed(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any] | None = None,
+    force: bool = False,
+    precomputed: dict[tuple[str, str, str], list[int]] | None = None,
+) -> bool:
+    if not force:
+        row = conn.execute("SELECT v FROM meta_kv WHERE k = 'backfilled_agy_transcripts_v1'").fetchone()
+        if row is not None:
+            return False
+    if precomputed is not None:
+        return _apply_agy_transcripts_backfill(conn, precomputed)
+    return backfill_agy_transcripts(conn, cfg=cfg)
+
+
+def _normalize_quota_label(label: str) -> str:
+    clean = label.strip()
+    if " · " in clean:
+        clean = clean.split(" · ", 1)[0].strip()
+    return clean
+
+
+def _record_quota_snapshots(conn: sqlite3.Connection, now_ts: int, pid: str, acct: str, limits: list[dict[str, Any]], cum_tokens: int) -> None:
+    # AGY: generic "Session (5-hour)"/"Weekly (7-day)" labels duplicate the
+    # Claude+GPT bucket; skip them when per-family buckets are present.
+    _has_family = pid == "agy" and any(
+        isinstance(l, dict) and any(k in str(l.get("label") or "").lower() for k in ("gemini", "claude"))
+        for l in limits
+    )
+    for lim in limits:
+        if not isinstance(lim, dict):
+            continue
+        label = _normalize_quota_label(str(lim.get("label") or lim.get("title") or ""))
+        if not label:
+            continue
+        if _has_family and label in ("Session (5-hour)", "Weekly (7-day)"):
+            continue
+        pct = float(lim.get("percent") or 0.0)
+        resets_at = str(lim.get("resetsAt") or "")
+        if _parse_quota_reset_timestamp(resets_at) is None:
+            resets_at = ""
+        last = conn.execute(
+            "SELECT id, percent, cum_tokens, resets_at FROM quota_snapshots WHERE provider=? AND account=? AND label=? ORDER BY ts DESC LIMIT 1",
+            (pid, acct, label),
+        ).fetchone()
+        if (
+            last is None
+            or abs(last["percent"] - pct) >= 0.0005
+            or abs(last["cum_tokens"] - cum_tokens) >= 100000
+            or str(last["resets_at"] or "") != resets_at
+        ):
+            conn.execute(
+                "INSERT INTO quota_snapshots (ts, provider, account, label, percent, resets_at, cum_tokens, seen_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (now_ts, pid, acct, label, pct, resets_at, cum_tokens, now_ts),
+            )
+        else:
+            # unchanged value: heartbeat so readers know the collector still sees it
+            conn.execute("UPDATE quota_snapshots SET seen_ts=? WHERE id=?", (now_ts, last["id"]))
+
+
+def _safe_delta(cur: int, prev: int) -> int:
+    if cur >= prev:
+        return cur - prev
+    # Counter decreased (session pruning, log rotation, or cache reset):
+    # re-baseline watermark without injecting phantom tokens.
+    return 0
+
+
+def sync_once(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any] | None = None,
+    refresh_agy: bool = False,
+    force_backfill: bool = False,
+) -> int:
+    if cfg is None:
+        cfg = load_config()
+
+    if refresh_agy:
+        maybe_refresh_agy(force=True)
+        refresh_codex()
+
+    agy_precomputed: dict[tuple[str, str, str], list[int]] | None = None
+    agy_scan_failed = False
+    need_agy_backfill = force_backfill
+    if not need_agy_backfill:
+        try:
+            row = conn.execute("SELECT 1 FROM meta_kv WHERE k = 'backfilled_agy_transcripts_v1'").fetchone()
+            need_agy_backfill = row is None
+        except Exception:
+            need_agy_backfill = False
+    if need_agy_backfill:
+        fallback_acct = detect_active_account("agy", cfg, conn) or "default"
+        try:
+            agy_precomputed = _scan_agy_transcripts(cfg, fallback_acct=fallback_acct)
+        except AGYBackfillIncomplete as exc:
+            if force_backfill:
+                raise
+            print(f"omatokens: {exc}", file=sys.stderr, flush=True)
+            agy_scan_failed = True
+
+    with _sync_lock():
+        usage_map = read_usage_files()
+        now_dt = dt.datetime.now()
+        now_ts = int(now_dt.timestamp())
+        today_str = now_dt.strftime("%Y-%m-%d")
+        hour_int = now_dt.hour
+        total_delta = 0
+
+        with _write_tx(conn):
+            backfill_if_needed(conn, usage_map, cfg)
+            agy_backfilled = False
+            if not agy_scan_failed:
+                try:
+                    agy_backfilled = backfill_agy_transcripts_if_needed(
+                        conn, cfg=cfg, force=force_backfill, precomputed=agy_precomputed
+                    )
+                except AGYBackfillIncomplete as exc:
+                    if force_backfill:
+                        raise
+                    print(f"omatokens: {exc}", file=sys.stderr, flush=True)
+
+            for pid, data in usage_map.items():
+                acct = detect_active_account(pid, cfg, conn)
+                name = str(data.get("name") or pid)
+                tier = str(data.get("tierLabel") or "")
+                bal = data.get("balance") if isinstance(data.get("balance"), dict) else {}
+                limits = data.get("limits") if isinstance(data.get("limits"), list) else []
+
+                if pid == "agy":
+                    prev_row = conn.execute(
+                        "SELECT active_account FROM provider_meta WHERE provider='agy'"
+                    ).fetchone()
+                    sw_row = conn.execute(
+                        "SELECT v FROM meta_kv WHERE k='agy_account_switch_ms'"
+                    ).fetchone()
+                    switch_ms = int(float(sw_row["v"])) if sw_row else 0
+                    prev_acct = str(prev_row["active_account"]) if prev_row else ""
+                    if prev_acct and prev_acct != "default" and acct != prev_acct:
+                        switch_ms = int(time.time() * 1000)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('agy_account_switch_ms', ?)",
+                            (str(switch_ms),),
+                        )
+                        limits = read_limits_for_provider("agy", switch_ms=switch_ms)
+                    else:
+                        limits = read_limits_for_provider("agy", switch_ms=switch_ms)
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO provider_meta (
+                        provider, name, tier, active_account,
+                        balance_remaining, balance_funded, balance_spent, currency, limits_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pid,
+                        name,
+                        tier,
+                        acct,
+                        bal.get("remaining"),
+                        bal.get("funded"),
+                        bal.get("spent"),
+                        str(bal.get("currency") or "USD"),
+                        json.dumps(limits),
+                        str(data.get("updatedAt") or now_dt.isoformat()),
+                    ),
+                )
+
+                mu = data.get("modelUsage") or {}
+                cum_tokens_all = 0
+                for mv in mu.values():
+                    if isinstance(mv, dict):
+                        cum_tokens_all += (
+                            int(mv.get("inputTokens") or 0)
+                            + int(mv.get("outputTokens") or 0)
+                            + int(mv.get("cacheReadInputTokens") or 0)
+                            + int(mv.get("cacheCreationInputTokens") or 0)
+                        )
+
+                if limits:
+                    _record_quota_snapshots(conn, now_ts, pid, acct, limits, cum_tokens_all)
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO account_limits (provider, account, limits_json, updated_ts, tier)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (pid, acct, json.dumps(limits), now_ts, tier),
+                    )
+
+                provider_wm_count = conn.execute(
+                    "SELECT COUNT(*) FROM watermarks WHERE provider=?",
+                    (pid,),
+                ).fetchone()[0]
+                if provider_wm_count == 0 and mu:
+                    _seed_provider_initial(conn, pid, acct, data, today_str)
+                    continue
+
+                for mname, mv in mu.items():
+                    if not isinstance(mv, dict):
+                        continue
+                    inp = int(mv.get("inputTokens") or 0)
+                    outp = int(mv.get("outputTokens") or 0)
+                    cread = int(mv.get("cacheReadInputTokens") or 0)
+                    ccreate = int(mv.get("cacheCreationInputTokens") or 0)
+
+                    wm = conn.execute(
+                        "SELECT input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens FROM watermarks WHERE provider=? AND model=?",
+                        (pid, str(mname)),
+                    ).fetchone()
+
+                    if wm is None:
+                        d_in, d_out, d_cr, d_cc = inp, outp, cread, ccreate
+                    else:
+                        d_in = _safe_delta(inp, wm["input_tokens"])
+                        d_out = _safe_delta(outp, wm["output_tokens"])
+                        d_cr = _safe_delta(cread, wm["cache_read_tokens"])
+                        d_cc = _safe_delta(ccreate, wm["cache_creation_tokens"])
+
+                    dtot = d_in + d_out + d_cr + d_cc
+                    if dtot > 0:
+                        conn.execute(
+                            """
+                            INSERT INTO samples (
+                                ts, date, hour, provider, account, model,
+                                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (now_ts, today_str, hour_int, pid, acct, str(mname), d_in, d_out, d_cr, d_cc, dtot),
+                        )
+                        if not (pid == "agy" and agy_backfilled):
+                            _upsert_daily(conn, today_str, pid, acct, str(mname), d_in, d_out, d_cr, d_cc)
+                        total_delta += dtot
+
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO watermarks (
+                            provider, model,
+                            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (pid, str(mname), inp, outp, cread, ccreate),
+                    )
+
+        return total_delta
+
+
+def _format_reset_countdown(resets_at: str, active: bool = True) -> str:
+    if _parse_quota_reset_timestamp(resets_at) is None:
+        return ""
+    try:
+        iso = resets_at.replace("Z", "+00:00")
+        target = dt.datetime.fromisoformat(iso)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=dt.timezone.utc)
+        now = dt.datetime.now(dt.timezone.utc)
+        secs = int((target - now).total_seconds())
+        if secs <= 0:
+            return "resetting" if active else "reset"
+        days, rem = divmod(secs, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins = rem // 60
+        if days > 0:
+            return f"{days}d {hours}h"
+        if hours > 0:
+            return f"{hours}h {mins}m"
+        return f"{mins}m"
+    except Exception:
+        return ""
+
+
+def _model_matches_quota_label(provider: str, model: str, label: str) -> bool:
+    m = (model or "").lower()
+    lbl = (label or "").lower()
+    if provider in ("agy", "antigravity"):
+        if "argon" in lbl:
+            return "argon" in m
+        if "claude" in lbl or "gpt" in lbl:
+            return any(k in m for k in ("claude", "sonnet", "opus", "haiku", "gpt"))
+        if "gemini" in lbl:
+            return "gemini" in m and "argon" not in m
+    return True
+
+
+def _quota_window_seconds(label: str) -> int | None:
+    lbl = (label or "").lower()
+    if "5-hour" in lbl or "5h" in lbl or "session" in lbl:
+        return 5 * 3600
+    if "week" in lbl or "7-day" in lbl:
+        return 7 * 86400
+    if "day" in lbl or "daily" in lbl:
+        return 86400
+    return None
+
+
+def _parse_iso_timestamp(iso_str: str) -> int | None:
+    if not iso_str:
+        return None
+    try:
+        target = dt.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=dt.timezone.utc)
+        return int(target.timestamp())
+    except Exception:
+        return None
+
+
+def _parse_quota_reset_timestamp(iso_str: str) -> int | None:
+    timestamp = _parse_iso_timestamp(iso_str)
+    return timestamp if timestamp is not None and timestamp > 0 else None
+
+
+def _sum_filtered_usage(
+    provider: str,
+    label: str,
+    rows: list[sqlite3.Row],
+) -> tuple[int, float]:
+    total_tok = 0
+    total_usd = 0.0
+    for row in rows:
+        mdl = str(row["model"] or "")
+        if not _model_matches_quota_label(provider, mdl, label):
+            continue
+        inp = int(row["input_tokens"] or 0)
+        outp = int(row["output_tokens"] or 0)
+        cread = int(row["cache_read_tokens"] or 0)
+        ccreate = int(row["cache_creation_tokens"] or 0)
+        tot = int(row["total_tokens"] or 0)
+        if tot <= 0:
+            continue
+        total_tok += tot
+        total_usd += _estimate_usd(provider, inp, outp, cread, ccreate, tot, mdl)
+    return total_tok, total_usd
+
+
+def compute_quotas(conn: sqlite3.Connection, today_s: str, week_s: str) -> list[dict[str, Any]]:
+    quotas: list[dict[str, Any]] = []
+    acct_tiers = (load_config().get("account_tiers") or {})
+    try:
+        rows = conn.execute(
+            """
+            SELECT al.provider,
+                   COALESCE(pm.name, al.provider) AS name,
+                   COALESCE(al.tier, '') AS acct_tier,
+                   COALESCE(pm.tier, '') AS pm_tier,
+                   al.account AS account,
+                   al.limits_json,
+                   CASE WHEN al.account = pm.active_account THEN 1 ELSE 0 END AS is_active
+            FROM account_limits al
+            LEFT JOIN provider_meta pm ON pm.provider = al.provider
+            ORDER BY al.provider, is_active DESC, al.account
+            """
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            """
+            SELECT al.provider,
+                   COALESCE(pm.name, al.provider) AS name,
+                   '' AS acct_tier,
+                   COALESCE(pm.tier, '') AS pm_tier,
+                   al.account AS account,
+                   al.limits_json,
+                   CASE WHEN al.account = pm.active_account THEN 1 ELSE 0 END AS is_active
+            FROM account_limits al
+            LEFT JOIN provider_meta pm ON pm.provider = al.provider
+            ORDER BY al.provider, is_active DESC, al.account
+            """
+        ).fetchall()
+    seen_pairs: set[tuple[str, str]] = {(str(r["provider"]), str(r["account"])) for r in rows}
+
+    # Include any provider_meta limits not yet present in account_limits
+    extra_rows = conn.execute(
+        "SELECT provider, name, '' AS acct_tier, tier AS pm_tier, active_account AS account, limits_json, 1 AS is_active FROM provider_meta ORDER BY provider"
+    ).fetchall()
+    all_rows = list(rows)
+    for er in extra_rows:
+        if (str(er["provider"]), str(er["account"])) not in seen_pairs:
+            all_rows.append(er)
+
+    for r in all_rows:
+        pid_s = str(r["provider"])
+        acct_s = str(r["account"])
+        is_act_row = bool(r["is_active"])
+        resolved_tier = str(
+            acct_tiers.get(f"{pid_s}:{acct_s}")
+            or acct_tiers.get(acct_s)
+            or r["acct_tier"]
+            or (r["pm_tier"] if is_act_row else "")
+        )
+        try:
+            lims = json.loads(r["limits_json"] or "[]")
+        except Exception:
+            lims = []
+        if not lims:
+            continue
+
+        pid = r["provider"]
+        acct = r["account"]
+        is_active = bool(r["is_active"])
+
+        for lim in lims:
+            label = _normalize_quota_label(str(lim.get("label") or lim.get("title") or ""))
+            if not label:
+                continue
+            pct = float(lim.get("percent") or 0.0)
+            resets_at = str(lim.get("resetsAt") or "")
+            if _parse_quota_reset_timestamp(resets_at) is None:
+                resets_at = ""
+            countdown = _format_reset_countdown(resets_at, active=is_active)
+            if not is_active and countdown == "reset":
+                pct = 0.0
+
+            # Compute observed tokens per 1% quota from quota_snapshots since last reset,
+            # using family-filtered samples over the exact snapshot window.
+            snap_cutoff = int(time.time()) - 14 * 86400
+            snaps = conn.execute(
+                "SELECT ts, percent, cum_tokens, resets_at FROM quota_snapshots WHERE provider=? AND account=? AND label=? AND ts>=? ORDER BY ts ASC",
+                (pid, acct, label, snap_cutoff),
+            ).fetchall()
+
+            tokens_per_1pct = None
+            avg_cost_per_m = None
+            burn_pct_per_hour = None
+            if len(snaps) >= 2:
+                start_idx = 0
+                for i in range(1, len(snaps)):
+                    prev_r = str(snaps[i - 1]["resets_at"] or "")
+                    cur_r = str(snaps[i]["resets_at"] or "")
+                    reset_changed = bool(prev_r and cur_r and prev_r != cur_r)
+                    if snaps[i]["percent"] < snaps[i - 1]["percent"] - 0.0005 or reset_changed:
+                        start_idx = i
+                seg = snaps[start_idx:]
+                if len(seg) >= 2:
+                    dt_seg = int(seg[-1]["ts"]) - int(seg[0]["ts"])
+                    dpct = seg[-1]["percent"] - seg[0]["percent"]
+                    if dt_seg >= 1200 and dpct > 0:
+                        burn_pct_per_hour = round((dpct * 100.0) / (dt_seg / 3600.0), 3)
+                    if dpct >= 0.005:
+                        samp_rows = conn.execute(
+                            """
+                            SELECT model, input_tokens, output_tokens,
+                                   cache_read_tokens, cache_creation_tokens, total_tokens
+                            FROM samples
+                            WHERE provider=? AND account=? AND ts>? AND ts<=?
+                            """,
+                            (pid, acct, int(seg[0]["ts"]), int(seg[-1]["ts"])),
+                        ).fetchall()
+                        seg_tok, seg_usd = _sum_filtered_usage(pid, label, samp_rows)
+                        if seg_tok > 0:
+                            tokens_per_1pct = seg_tok / (dpct * 100.0)
+                            avg_cost_per_m = seg_usd / (seg_tok / 1_000_000.0)
+                        else:
+                            dtok = seg[-1]["cum_tokens"] - seg[0]["cum_tokens"]
+                            is_sub_family = pid in ("agy", "antigravity") and any(
+                                k in label.lower() for k in ("argon", "claude", "gpt")
+                            )
+                            if dtok > 0 and not is_sub_family:
+                                tokens_per_1pct = dtok / (dpct * 100.0)
+
+            # Fallback heuristic estimate when pct > 0.1% and no snapshot delta yet,
+            # bounded to the active quota window and filtered to the bucket's model family.
+            if tokens_per_1pct is None and pct >= 0.001:
+                reset_ts = _parse_quota_reset_timestamp(resets_at)
+                win_sec = _quota_window_seconds(label)
+                win_start_ts = (reset_ts - win_sec) if (reset_ts is not None and win_sec is not None) else None
+                fb_tok = 0
+                fb_usd = 0.0
+
+                if win_start_ts is not None:
+                    samp_rows = conn.execute(
+                        """
+                        SELECT model, input_tokens, output_tokens,
+                               cache_read_tokens, cache_creation_tokens, total_tokens
+                        FROM samples
+                        WHERE provider=? AND account=? AND ts>=?
+                        """,
+                        (pid, acct, win_start_ts),
+                    ).fetchall()
+                    fb_tok, fb_usd = _sum_filtered_usage(pid, label, samp_rows)
+
+                if fb_tok == 0:
+                    lbl_l = label.lower()
+                    d_start: str | None = None
+                    if "week" in lbl_l or "7-day" in lbl_l:
+                        if win_start_ts is not None:
+                            win_date = dt.datetime.fromtimestamp(win_start_ts).strftime("%Y-%m-%d")
+                            d_start = max(week_s, win_date)
+                        else:
+                            d_start = week_s
+                    elif "5-hour" in lbl_l or "5h" in lbl_l or "session" in lbl_l or "daily" in lbl_l or "day" in lbl_l:
+                        d_start = today_s
+                    if d_start is not None:
+                        daily_rows = conn.execute(
+                            """
+                            SELECT model,
+                                   SUM(input_tokens) AS input_tokens,
+                                   SUM(output_tokens) AS output_tokens,
+                                   SUM(cache_read_tokens) AS cache_read_tokens,
+                                   SUM(cache_creation_tokens) AS cache_creation_tokens,
+                                   SUM(total_tokens) AS total_tokens
+                            FROM daily_totals
+                            WHERE provider=? AND account=? AND date>=? AND date!='prior'
+                            GROUP BY model
+                            """,
+                            (pid, acct, d_start),
+                        ).fetchall()
+                        fb_tok, fb_usd = _sum_filtered_usage(pid, label, daily_rows)
+
+                if fb_tok > 0:
+                    tokens_per_1pct = fb_tok / (pct * 100.0)
+                    avg_cost_per_m = fb_usd / (fb_tok / 1_000_000.0)
+
+            est_remaining = None
+            if tokens_per_1pct is not None and pct < 1.0:
+                est_remaining = int(tokens_per_1pct * ((1.0 - pct) * 100.0))
+
+            reset_ts_val = _parse_quota_reset_timestamp(resets_at)
+            resets_in_seconds = max(0, int(reset_ts_val - time.time())) if reset_ts_val is not None else None
+            eta_label = None
+            if 0.0 < pct < 1.0 and burn_pct_per_hour is not None and burn_pct_per_hour > 0:
+                hours_left = ((1.0 - pct) * 100.0) / burn_pct_per_hour
+                eta_label = f"~{hours_left:.1f}h"
+            lbl_low = label.lower()
+            q_window = "5h" if ("5h" in lbl_low or "5-hour" in lbl_low or "session" in lbl_low) else ("weekly" if ("week" in lbl_low or "7-day" in lbl_low) else ("daily" if ("daily" in lbl_low or "day" in lbl_low) else None))
+
+            quotas.append({
+                "provider": pid,
+                "name": r["name"],
+                "tier": resolved_tier,
+                "account": acct,
+                "active": is_active,
+                "label": label,
+                "window": q_window,
+                "percent": pct,
+                "resets_in": countdown,
+                "resets_in_seconds": resets_in_seconds,
+                "burn_pct_per_hour": burn_pct_per_hour,
+                "eta_label": eta_label,
+                "tokens_per_1pct": int(tokens_per_1pct) if tokens_per_1pct else None,
+                "est_remaining_tokens": est_remaining,
+                "avg_cost_per_m": round(avg_cost_per_m, 4) if avg_cost_per_m else None,
+            })
+    return quotas
+
+
+def fetch_usd_brl_rate() -> float | None:
+    endpoints = (
+        ("https://economia.awesomeapi.com.br/json/last/USD-BRL", lambda d: float((d.get("USDBRL") or {}).get("bid") or 0)),
+        ("https://open.er-api.com/v6/latest/USD", lambda d: float((d.get("rates") or {}).get("BRL") or 0)),
+    )
+    for url, extract in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"omatokens/{VERSION}"})
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            rate = extract(data)
+            if 0.5 < rate < 50.0:
+                return round(rate, 4)
+        except Exception:
+            continue
+    return None
+
+
+def get_usd_brl_rate(conn: sqlite3.Connection, refresh: bool = False) -> tuple[float, int]:
+    rate = DEFAULT_USD_BRL
+    ts = 0
+    try:
+        rows = conn.execute(
+            "SELECT k, v FROM meta_kv WHERE k IN ('usd_brl_rate', 'usd_brl_ts')"
+        ).fetchall()
+        kv = {str(r["k"]): str(r["v"]) for r in rows}
+        if "usd_brl_rate" in kv:
+            r_val = float(kv["usd_brl_rate"])
+            if 0.5 < r_val < 50.0:
+                rate = r_val
+        if "usd_brl_ts" in kv:
+            ts = int(float(kv["usd_brl_ts"]))
+    except Exception:
+        pass
+
+    now_ts = int(time.time())
+    if refresh and (ts <= 0 or (now_ts - ts) >= USD_BRL_TTL_S):
+        fresh = fetch_usd_brl_rate()
+        if fresh is not None:
+            try:
+                with _write_tx(conn):
+                    conn.execute("INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('usd_brl_rate', ?)", (str(fresh),))
+                    conn.execute("INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('usd_brl_ts', ?)", (str(now_ts),))
+                return fresh, now_ts
+            except Exception:
+                return fresh, now_ts
+    return rate, ts
+
+
+def _model_pricing_and_role_meta(provider: str, model: str = "") -> tuple[tuple[float, float, float, float], str, bool]:
+    m = (model or "").lower()
+    if m:
+        for pattern, rates, role in MODEL_RATE_RULES:
+            if pattern in m:
+                r_in, r_out, r_cr = rates
+                r_cc = round(r_in * 1.25, 4)
+                return (r_in, r_out, r_cr, r_cc), role, False
+    r_in, r_out, r_cr = PROVIDER_RATES_PER_M.get(provider, (1.0, 4.0, 0.1))
+    r_cc = round(r_in * 1.25, 4)
+    return (r_in, r_out, r_cr, r_cc), "General tasks", True
+
+
+def _model_pricing_and_role(provider: str, model: str = "") -> tuple[tuple[float, float, float], str]:
+    (r_in, r_out, r_cr, _), role, _ = _model_pricing_and_role_meta(provider, model)
+    return (r_in, r_out, r_cr), role
+
+
+def _estimate_usd(
+    provider: str,
+    inp: int,
+    outp: int,
+    cread: int,
+    ccreate: int,
+    total: int,
+    model: str = "",
+) -> float:
+    (r_in, r_out, r_cr, r_cc), _, _ = _model_pricing_and_role_meta(provider, model)
+    if inp + outp + cread + ccreate > 0:
+        return (inp * r_in + outp * r_out + cread * r_cr + ccreate * r_cc) / 1_000_000.0
+    # Blended estimate when only total is available (typical 90% cache/input, 10% output)
+    blended = (0.85 * r_cr + 0.10 * r_in + 0.05 * r_out)
+    return (total * blended) / 1_000_000.0
+
+
+def _match_quota_for_model(
+    provider: str,
+    model: str,
+    quotas: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    m = (model or "").lower()
+    best: dict[str, Any] | None = None
+    best_key = (-1, -1, -1)
+
+    for q in quotas:
+        if str(q.get("provider") or "") != provider:
+            continue
+        t_per_1 = q.get("tokens_per_1pct")
+        if not t_per_1 or float(t_per_1) <= 0:
+            continue
+        lbl = str(q.get("label") or "").lower()
+
+        family_score = 0
+        if provider in ("agy", "antigravity"):
+            if "argon" in m:
+                if "argon" in lbl:
+                    family_score = 4
+                elif "gemini" in lbl and "argon" not in lbl:
+                    family_score = 2
+            elif any(k in m for k in ("claude", "sonnet", "opus", "haiku", "gpt")):
+                if "claude" in lbl or "gpt" in lbl:
+                    family_score = 4
+            elif "gemini" in m:
+                if "gemini" in lbl and "argon" not in lbl:
+                    family_score = 4
+            else:
+                if "weekly" in lbl or "session" in lbl or "5-hour" in lbl:
+                    family_score = 1
+        else:
+            family_score = 2
+
+        if family_score <= 0:
+            continue
+
+        window_score = 2 if ("week" in lbl or "7-day" in lbl) else 1
+        active_score = 1 if q.get("active") else 0
+        cand_key = (family_score, window_score, active_score)
+        if cand_key > best_key:
+            best_key = cand_key
+            best = q
+
+    return best
+
+
+def _compute_efficiency_score(
+    cost_per_m: float,
+    cache_hit_pct: float,
+    quota_pct_per_m: float | None,
+) -> int:
+    price_score = 100.0 / (1.0 + (max(0.0, cost_per_m) / 0.55) ** 1.15)
+    cache_score = max(0.0, min(100.0, cache_hit_pct))
+    if quota_pct_per_m is not None and quota_pct_per_m >= 0.0:
+        quota_score = 100.0 / (1.0 + (quota_pct_per_m / 0.25) ** 1.1)
+        raw = 0.55 * price_score + 0.25 * cache_score + 0.20 * quota_score
+    else:
+        raw = 0.70 * price_score + 0.30 * cache_score
+    return int(round(max(0.0, min(100.0, raw))))
+
+
+def _period_dates(period: str, custom_days: int) -> tuple[str, str]:
+    today = dt.date.today()
+    if period == "day":
+        return today.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+    if period == "week":
+        start = today - dt.timedelta(days=6)
+        return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+    if period == "month":
+        start = today.replace(day=1)
+        return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+    if period == "year":
+        start = today.replace(month=1, day=1)
+        return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+    if period == "custom":
+        start = today - dt.timedelta(days=max(1, custom_days) - 1)
+        return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+    return "0000-00-00", "9999-12-31"
+
+
+def cmd_now(conn: sqlite3.Connection, cfg: dict[str, Any], as_json: bool) -> None:
+    sync_once(conn, cfg)
+    today = dt.date.today()
+    today_s = today.strftime("%Y-%m-%d")
+    month_s = today.replace(day=1).strftime("%Y-%m-%d")
+    week_s = (today - dt.timedelta(days=6)).strftime("%Y-%m-%d")
+
+    today_tok = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM daily_totals WHERE date = ?", (today_s,)).fetchone()[0]
+    week_tok = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM daily_totals WHERE date >= ? AND date != 'prior'", (week_s,)).fetchone()[0]
+    month_tok = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM daily_totals WHERE date >= ? AND date != 'prior'", (month_s,)).fetchone()[0]
+    all_tok = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM daily_totals").fetchone()[0]
+
+    cutoff_15m = int(time.time()) - 900
+    rate_15m = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM samples WHERE ts >= ?", (cutoff_15m,)).fetchone()[0]
+
+    providers = []
+    for r in conn.execute("SELECT * FROM provider_meta ORDER BY provider").fetchall():
+        ptot = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM daily_totals WHERE provider = ?", (r["provider"],)).fetchone()[0]
+        ptod = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM daily_totals WHERE provider = ? AND date = ?", (r["provider"], today_s)).fetchone()[0]
+        if ptot > 0 or r["balance_remaining"] is not None:
+            providers.append({
+                "id": r["provider"],
+                "name": r["name"],
+                "tier": r["tier"],
+                "active_account": r["active_account"],
+                "today_tokens": ptod,
+                "total_tokens": ptot,
+                "balance_remaining": r["balance_remaining"],
+                "balance_funded": r["balance_funded"],
+                "balance_spent": r["balance_spent"],
+                "currency": r["currency"],
+            })
+
+    acct_rows = conn.execute(
+        """
+        SELECT provider, account,
+               SUM(CASE WHEN date = ? THEN total_tokens ELSE 0 END) AS today_tokens,
+               SUM(total_tokens) AS total_tokens
+        FROM daily_totals
+        GROUP BY provider, account
+        HAVING total_tokens > 0
+        ORDER BY total_tokens DESC
+        """,
+        (today_s,),
+    ).fetchall()
+
+    quotas = compute_quotas(conn, today_s, week_s)
+    usd_brl, usd_brl_ts = get_usd_brl_rate(conn, refresh=False)
+    last_sync_row = conn.execute("SELECT MAX(updated_at) AS ts FROM provider_meta").fetchone()
+    raw_sync = last_sync_row["ts"] if last_sync_row else None
+    last_sync_ts = int(time.time())
+    if raw_sync is not None:
+        try:
+            last_sync_ts = int(float(raw_sync))
+        except (TypeError, ValueError):
+            parsed_ts = _parse_iso_timestamp(str(raw_sync))
+            if parsed_ts is not None:
+                last_sync_ts = int(parsed_ts)
+
+    payload = {
+        "status": "ok",
+        "version": VERSION,
+        "last_sync_ts": last_sync_ts,
+        "today_tokens": today_tok,
+        "week_tokens": week_tok,
+        "month_tokens": month_tok,
+        "all_tokens": all_tok,
+        "rate_15m_tokens": rate_15m,
+        "bar_label_mode": cfg.get("bar_label_mode", "today"),
+        "high_token_threshold": cfg.get("high_token_threshold", 50000000),
+        "custom_days": cfg.get("custom_days", 14),
+        "currency": str(cfg.get("currency", "USD")).upper(),
+        "usd_brl": usd_brl,
+        "usd_brl_ts": usd_brl_ts,
+        "providers": providers,
+        "accounts": [dict(r) for r in acct_rows],
+        "quotas": quotas,
+        "updated_at": dt.datetime.now().isoformat(),
+    }
+
+    if as_json:
+        print(json.dumps(payload))
+    else:
+        print(f"Today: {today_tok:,} | Week: {week_tok:,} | Month: {month_tok:,} | All-time: {all_tok:,}")
+        for a in acct_rows:
+            print(f"  {a['provider']} ({a['account']}): today={a['today_tokens']:,}, all={a['total_tokens']:,}")
+
+
+def cmd_period(conn: sqlite3.Connection, cfg: dict[str, Any], period: str, custom_days: int, as_json: bool) -> None:
+    sync_once(conn, cfg)
+    start_s, end_s = _period_dates(period, custom_days)
+    today = dt.date.today()
+    today_s = today.strftime("%Y-%m-%d")
+    week_s = (today - dt.timedelta(days=6)).strftime("%Y-%m-%d")
+
+    buckets = []
+    if period == "day":
+        rows = conn.execute(
+            "SELECT hour, SUM(total_tokens) AS tokens FROM samples WHERE date = ? GROUP BY hour ORDER BY hour",
+            (start_s,),
+        ).fetchall()
+        by_hour = {int(r["hour"]): int(r["tokens"]) for r in rows}
+        now_h = dt.datetime.now().hour
+        active_hours = [h for h, tok in by_hour.items() if tok > 0 and h <= now_h]
+        start_h = min(active_hours) if active_hours else now_h
+        for h in range(start_h, now_h + 1):
+            buckets.append({"label": f"{h:02d}:00", "tokens": int(by_hour.get(h, 0)), "partial": (h == now_h)})
+    elif period == "year":
+        rows = conn.execute(
+            """
+            SELECT substr(date, 1, 7) AS ym, SUM(total_tokens) AS tokens
+            FROM daily_totals
+            WHERE date >= ? AND date <= ? AND date != 'prior'
+            GROUP BY ym ORDER BY ym
+            """,
+            (start_s, end_s),
+        ).fetchall()
+        by_ym = {r["ym"]: int(r["tokens"]) for r in rows}
+        cur_ym = today.strftime("%Y-%m")
+        for m in range(1, today.month + 1):
+            ym = f"{today.year:04d}-{m:02d}"
+            buckets.append({"label": ym, "tokens": by_ym.get(ym, 0), "partial": (ym == cur_ym)})
+    else:
+        rows = conn.execute(
+            """
+            SELECT date, SUM(total_tokens) AS tokens
+            FROM daily_totals
+            WHERE date >= ? AND date <= ? AND date != 'prior'
+            GROUP BY date ORDER BY date
+            """,
+            (start_s, end_s),
+        ).fetchall()
+        by_date = {r["date"]: int(r["tokens"]) for r in rows}
+        start_d = dt.datetime.strptime(start_s, "%Y-%m-%d").date()
+        end_d = dt.datetime.strptime(end_s, "%Y-%m-%d").date()
+        cur_d = start_d
+        while cur_d <= end_d:
+            d = cur_d.strftime("%Y-%m-%d")
+            buckets.append({"label": d[5:], "date": d, "tokens": by_date.get(d, 0), "partial": (d == today_s)})
+            cur_d += dt.timedelta(days=1)
+
+    where_clause = "date >= ? AND date <= ? AND date != 'prior'"
+    acct_model_rows = conn.execute(
+        f"""
+        SELECT provider, account, model,
+               SUM(input_tokens) AS input_tokens,
+               SUM(output_tokens) AS output_tokens,
+               SUM(cache_read_tokens) AS cache_read_tokens,
+               SUM(cache_creation_tokens) AS cache_creation_tokens,
+               SUM(total_tokens) AS total_tokens
+        FROM daily_totals
+        WHERE {where_clause}
+        GROUP BY provider, account, model
+        HAVING total_tokens > 0
+        """,
+        (start_s, end_s),
+    ).fetchall()
+
+    acct_agg: dict[tuple[str, str], dict[str, Any]] = {}
+    est_usd_total = 0.0
+    for r in acct_model_rows:
+        prov = str(r["provider"])
+        acct = str(r["account"])
+        mdl = str(r["model"])
+        inp = int(r["input_tokens"] or 0)
+        outp = int(r["output_tokens"] or 0)
+        cread = int(r["cache_read_tokens"] or 0)
+        ccreate = int(r["cache_creation_tokens"] or 0)
+        tot = int(r["total_tokens"] or 0)
+        usd = _estimate_usd(prov, inp, outp, cread, ccreate, tot, mdl)
+        est_usd_total += usd
+        key = (prov, acct)
+        if key not in acct_agg:
+            acct_agg[key] = {
+                "provider": prov,
+                "account": acct,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_creation_tokens": 0,
+                "total_tokens": 0,
+                "_usd": 0.0,
+            }
+        entry = acct_agg[key]
+        entry["input_tokens"] += inp
+        entry["output_tokens"] += outp
+        entry["cache_read_tokens"] += cread
+        entry["cache_creation_tokens"] += ccreate
+        entry["total_tokens"] += tot
+        entry["_usd"] += usd
+
+    accounts_out = []
+    for entry in sorted(acct_agg.values(), key=lambda x: x["total_tokens"], reverse=True):
+        usd_val = entry.pop("_usd")
+        entry["est_api_usd"] = round(usd_val, 2)
+        accounts_out.append(entry)
+
+    quotas = compute_quotas(conn, today_s, week_s)
+
+    model_rows = conn.execute(
+        f"""
+        SELECT provider,
+               CASE WHEN model = 'daily-aggregate' THEN provider || ' (unsplit days)' ELSE model END AS model,
+               SUM(input_tokens) AS input_tokens,
+               SUM(output_tokens) AS output_tokens,
+               SUM(cache_read_tokens) AS cache_read_tokens,
+               SUM(cache_creation_tokens) AS cache_creation_tokens,
+               SUM(total_tokens) AS total_tokens
+        FROM daily_totals
+        WHERE {where_clause} AND model NOT IN ('all-models', 'historical')
+        GROUP BY provider, CASE WHEN model = 'daily-aggregate' THEN provider || ' (unsplit days)' ELSE model END
+        HAVING total_tokens > 0
+        ORDER BY total_tokens DESC
+        LIMIT 12
+        """,
+        (start_s, end_s),
+    ).fetchall()
+
+    models_out = []
+    for r in model_rows:
+        d = dict(r)
+        prov = str(d["provider"])
+        mdl = str(d["model"])
+        inp = int(d["input_tokens"] or 0)
+        outp = int(d["output_tokens"] or 0)
+        cread = int(d["cache_read_tokens"] or 0)
+        ccreate = int(d["cache_creation_tokens"] or 0)
+        tot = int(d["total_tokens"] or 0)
+        _, role_hint = _model_pricing_and_role(prov, mdl)
+        usd = _estimate_usd(prov, inp, outp, cread, ccreate, tot, mdl)
+        cache_denom = inp + cread
+        cache_hit_pct = round(100.0 * cread / cache_denom, 1) if cache_denom > 0 else 0.0
+        cost_per_m = round(usd / (tot / 1_000_000.0), 3) if tot > 0 else 0.0
+        cost_per_task_usd = round(cost_per_m * 0.2, 4)
+
+        matched_q = _match_quota_for_model(prov, mdl, quotas)
+        if matched_q is not None and matched_q.get("tokens_per_1pct"):
+            base_t_per_1 = float(matched_q["tokens_per_1pct"])
+            base_pct_per_m = 1_000_000.0 / base_t_per_1
+            ref_cost = matched_q.get("avg_cost_per_m")
+            if ref_cost is not None and float(ref_cost) > 0.0 and cost_per_m > 0.0:
+                weight = max(0.15, min(8.0, cost_per_m / float(ref_cost)))
+                quota_pct_per_m: float | None = round(base_pct_per_m * weight, 4)
+                t_per_1: int | None = int(round(1_000_000.0 / quota_pct_per_m)) if quota_pct_per_m > 0 else int(base_t_per_1)
+            else:
+                quota_pct_per_m = round(base_pct_per_m, 4)
+                t_per_1 = int(base_t_per_1)
+            quota_label: str | None = str(matched_q.get("label") or "")
+        else:
+            t_per_1 = None
+            quota_pct_per_m = None
+            quota_label = None
+
+        eff_score = _compute_efficiency_score(cost_per_m, cache_hit_pct, quota_pct_per_m)
+        if eff_score >= 78:
+            efficiency_tier = "high"
+        elif eff_score >= 55:
+            efficiency_tier = "medium"
+        else:
+            efficiency_tier = "low"
+
+        d["est_api_usd"] = round(usd, 2)
+        d["cache_hit_pct"] = cache_hit_pct
+        d["cost_per_m"] = cost_per_m
+        d["cost_per_task_usd"] = cost_per_task_usd
+        d["quota_pct_per_m"] = quota_pct_per_m
+        d["tokens_per_1pct"] = t_per_1
+        d["quota_label"] = quota_label
+        d["efficiency_score"] = eff_score
+        d["efficiency_tier"] = efficiency_tier
+        d["recommended_for"] = role_hint
+        models_out.append(d)
+
+    # Assign 1-based efficiency_rank and human-friendly efficiency_label without altering volume ordering
+    ranked_indices = sorted(
+        range(len(models_out)),
+        key=lambda i: (
+            -int(models_out[i]["efficiency_score"]),
+            float(models_out[i]["cost_per_m"]),
+            -int(models_out[i]["total_tokens"]),
+        ),
+    )
+    for rank, idx in enumerate(ranked_indices, start=1):
+        m_item = models_out[idx]
+        m_item["efficiency_rank"] = rank
+        tier = m_item["efficiency_tier"]
+        if rank == 1 and tier == "high":
+            m_item["efficiency_label"] = "Best Value"
+        elif tier == "high":
+            m_item["efficiency_label"] = "Eco"
+        elif tier == "medium":
+            m_item["efficiency_label"] = "Balanced"
+        else:
+            m_item["efficiency_label"] = "Heavy"
+
+    total_period = sum(r["total_tokens"] for r in accounts_out)
+    payload = {
+        "status": "ok",
+        "period": period,
+        "start": start_s,
+        "end": end_s,
+        "total_tokens": total_period,
+        "est_api_usd": round(est_usd_total, 2),
+        "buckets": buckets,
+        "accounts": accounts_out,
+        "models": models_out,
+        "quotas": quotas,
+    }
+
+    if as_json:
+        print(json.dumps(payload))
+    else:
+        print(f"{period.upper()} ({start_s} .. {end_s}): {total_period:,} tokens (~${est_usd_total:,.2f} API equiv)")
+        for a in accounts_out:
+            print(f"  {a['provider']} ({a['account']}): {a['total_tokens']:,} (~${a['est_api_usd']:,.2f})")
+
+
+def cmd_chart(conn: sqlite3.Connection, cfg: dict[str, Any], period: str, custom_days: int, as_json: bool) -> None:
+    start_s, end_s = _period_dates(period, custom_days)
+    points = []
+    if period == "day":
+        rows = conn.execute(
+            """
+            SELECT (ts / 900) * 900 AS bucket_ts, SUM(total_tokens) AS tokens
+            FROM samples WHERE date = ?
+            GROUP BY bucket_ts ORDER BY bucket_ts
+            """,
+            (start_s,),
+        ).fetchall()
+        by_ts = {int(r["bucket_ts"]): int(r["tokens"]) for r in rows}
+        if by_ts:
+            now_ts = int(time.time())
+            today_start = int(dt.datetime.strptime(start_s, "%Y-%m-%d").timestamp())
+            floor_bt = max((today_start // 900) * 900, ((now_ts - 86400) // 900) * 900)
+            start_bt = max(floor_bt, min(by_ts) - 900)
+            end_bt = max(max(by_ts), (now_ts // 900) * 900)
+            bt = start_bt
+            while bt <= end_bt:
+                points.append({"ts": bt, "w": by_ts.get(bt, 0)})
+                bt += 900
+    else:
+        rows = conn.execute(
+            """
+            SELECT date, SUM(total_tokens) AS tokens
+            FROM daily_totals
+            WHERE date >= ? AND date <= ? AND date != 'prior'
+            GROUP BY date ORDER BY date
+            """,
+            (start_s, end_s),
+        ).fetchall()
+        by_date = {r["date"]: int(r["tokens"]) for r in rows}
+        if by_date:
+            start_d = dt.datetime.strptime(start_s, "%Y-%m-%d").date()
+            end_d = dt.datetime.strptime(end_s, "%Y-%m-%d").date()
+            cur_d = start_d
+            while cur_d <= end_d:
+                d = cur_d.strftime("%Y-%m-%d")
+                ts = int(dt.datetime(cur_d.year, cur_d.month, cur_d.day, 12, 0, 0).timestamp())
+                points.append({"ts": ts, "w": by_date.get(d, 0)})
+                cur_d += dt.timedelta(days=1)
+
+    payload = {"status": "ok", "period": period, "points": points}
+    if as_json:
+        print(json.dumps(payload))
+    else:
+        print(f"points={len(points)}")
+
+
+def cmd_quota(conn: sqlite3.Connection, cfg: dict[str, Any], as_json: bool) -> None:
+    sync_once(conn, cfg)
+    today = dt.date.today()
+    today_s = today.strftime("%Y-%m-%d")
+    week_s = (today - dt.timedelta(days=6)).strftime("%Y-%m-%d")
+    quotas = compute_quotas(conn, today_s, week_s)
+    if as_json:
+        print(json.dumps({"status": "ok", "quotas": quotas}))
+        return
+    print(f"{'PROVIDER':10s} {'ACCOUNT':26s} {'QUOTA':18s} {'USED':>7s} {'RESET':>8s} {'TK / 1%':>12s} {'EST LEFT':>12s}")
+    for q in quotas:
+        tp1 = f"{q['tokens_per_1pct']:,}" if q["tokens_per_1pct"] else "-"
+        rem = f"{q['est_remaining_tokens']:,}" if q["est_remaining_tokens"] is not None else "-"
+        print(f"{q['provider']:10s} {q['account'][:26]:26s} {q['label'][:18]:18s} {q['percent']*100:6.1f}% {q['resets_in']:>8s} {tp1:>12s} {rem:>12s}")
+
+
+def cmd_status(conn: sqlite3.Connection, cfg: dict[str, Any]) -> None:
+    sync_once(conn, cfg)
+    first = conn.execute("SELECT MIN(date) FROM daily_totals WHERE date != 'prior'").fetchone()[0]
+    days = conn.execute("SELECT COUNT(DISTINCT date) FROM daily_totals WHERE date != 'prior'").fetchone()[0]
+    samples = conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+    all_tok = conn.execute("SELECT COALESCE(SUM(total_tokens),0) FROM daily_totals").fetchone()[0]
+
+    print(f"  version            {VERSION}")
+    print(f"  db                 {DB_PATH}")
+    print(f"  config             {CONFIG_PATH}")
+    print(f"  tracking_since     {first or 'today'}")
+    print(f"  days               {days}")
+    print(f"  samples            {samples}")
+    print(f"  all_time_tokens    {all_tok:,}")
+    print("  accounts:")
+    for r in conn.execute(
+        "SELECT provider, account, SUM(total_tokens) AS t FROM daily_totals GROUP BY provider, account HAVING t > 0 ORDER BY t DESC"
+    ).fetchall():
+        print(f"    - {r['provider']:14s} {r['account']:30s} {r['t']:>15,}")
+
+
+def cmd_daemon(cfg: dict[str, Any]) -> None:
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+    interval = max(5, int(cfg.get("interval_s", 30)))
+    conn = get_db()
+    tick = 0
+    try:
+        while _RUNNING:
+            try:
+                sync_once(conn, load_config(), refresh_agy=(tick % 4 == 0))
+                get_usd_brl_rate(conn, refresh=True)
+            except Exception as exc:
+                if conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                print(f"omatokens: sync error: {exc}", file=sys.stderr, flush=True)
+            tick += 1
+            for _ in range(interval):
+                if not _RUNNING:
+                    break
+                time.sleep(1)
+    finally:
+        conn.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="omatokens", description="Multi-account AI token meter for Omarchy.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    for name in ("now", "sync", "status", "daemon", "accounts", "quota"):
+        p = sub.add_parser(name)
+        if name in ("now", "accounts", "quota"):
+            p.add_argument("--json", action="store_true")
+        if name == "sync":
+            p.add_argument("--force", action="store_true")
+            p.add_argument("--backfill", action="store_true")
+
+    for name in ("day", "week", "month", "year", "custom"):
+        p = sub.add_parser(name)
+        if name == "custom":
+            p.add_argument("--days", type=int, default=14)
+        p.add_argument("--json", action="store_true")
+
+    pc = sub.add_parser("chart")
+    pc.add_argument("--period", default="week", choices=["day", "week", "month", "year", "custom"])
+    pc.add_argument("--days", type=int, default=14)
+    pc.add_argument("--json", action="store_true")
+
+    pcfg = sub.add_parser("config")
+    pcfg.add_argument("--bar-mode", choices=["today", "month", "all", "quota"])
+    pcfg.add_argument("--custom-days", type=int)
+    pcfg.add_argument("--high-threshold", type=int)
+    pcfg.add_argument("--currency", choices=["USD", "BRL"])
+    pcfg.add_argument("--alias", nargs=2, metavar=("ACCOUNT", "LABEL"))
+    pcfg.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    want_json = bool(getattr(args, "json", False)) or args.cmd == "sync"
+
+    try:
+        cfg = load_config()
+
+        if args.cmd == "daemon":
+            cmd_daemon(cfg)
+            return 0
+
+        conn = get_db()
+        try:
+            if args.cmd == "sync":
+                force = bool(getattr(args, "force", False))
+                backfill = bool(getattr(args, "backfill", False))
+                delta = sync_once(conn, cfg, refresh_agy=force, force_backfill=backfill)
+                if force:
+                    get_usd_brl_rate(conn, refresh=True)
+                print(json.dumps({"status": "ok", "delta": delta}))
+            elif args.cmd == "now":
+                cmd_now(conn, cfg, args.json)
+            elif args.cmd == "quota":
+                cmd_quota(conn, cfg, args.json)
+            elif args.cmd == "accounts":
+                sync_once(conn, cfg)
+                today_s = dt.date.today().strftime("%Y-%m-%d")
+                month_s = dt.date.today().replace(day=1).strftime("%Y-%m-%d")
+                rows = conn.execute(
+                    """
+                    SELECT provider, account,
+                           SUM(CASE WHEN date = ? THEN total_tokens ELSE 0 END) AS today_tokens,
+                           SUM(CASE WHEN date >= ? AND date != 'prior' THEN total_tokens ELSE 0 END) AS month_tokens,
+                           SUM(total_tokens) AS all_tokens
+                    FROM daily_totals
+                    GROUP BY provider, account
+                    HAVING all_tokens > 0
+                    ORDER BY all_tokens DESC
+                    """,
+                    (today_s, month_s),
+                ).fetchall()
+                if args.json:
+                    print(json.dumps({"status": "ok", "accounts": [dict(r) for r in rows]}))
+                else:
+                    print(f"{'PROVIDER':14s} {'ACCOUNT':30s} {'TODAY':>12s} {'MONTH':>14s} {'ALL-TIME':>16s}")
+                    for r in rows:
+                        print(f"{r['provider']:14s} {r['account']:30s} {r['today_tokens']:>12,} {r['month_tokens']:>14,} {r['all_tokens']:>16,}")
+            elif args.cmd in ("day", "week", "month", "year", "custom"):
+                cd = args.days if args.cmd == "custom" else int(cfg.get("custom_days", 14))
+                cmd_period(conn, cfg, args.cmd, cd, args.json)
+            elif args.cmd == "chart":
+                cmd_chart(conn, cfg, args.period, args.days, args.json)
+            elif args.cmd == "status":
+                cmd_status(conn, cfg)
+            elif args.cmd == "config":
+                changed = False
+                if args.bar_mode:
+                    cfg["bar_label_mode"] = args.bar_mode
+                    changed = True
+                if args.custom_days is not None:
+                    cfg["custom_days"] = max(1, min(365, args.custom_days))
+                    changed = True
+                if args.high_threshold is not None:
+                    cfg["high_token_threshold"] = max(100000, args.high_threshold)
+                    changed = True
+                if args.currency:
+                    cfg["currency"] = args.currency
+                    changed = True
+                if args.alias:
+                    aliases = cfg.get("account_aliases") or {}
+                    aliases[args.alias[0]] = args.alias[1]
+                    cfg["account_aliases"] = aliases
+                    changed = True
+                if changed:
+                    save_config(cfg)
+                if args.currency == "BRL":
+                    get_usd_brl_rate(conn, refresh=True)
+                print(json.dumps(cfg, indent=2) if args.json else json.dumps(cfg))
+        finally:
+            conn.close()
+        return 0
+    except Exception as exc:
+        if want_json:
+            print(json.dumps({"status": "error", "error": str(exc)}))
+        else:
+            print(f"omatokens: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,12 @@
+[Unit]
+Description=Omarchy token meter (multi-account AI usage sampler)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/omatokens daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

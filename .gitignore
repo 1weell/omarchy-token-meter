@@ -1,0 +1,36 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# SQLite databases & runtime locks
+*.db
+*.db-wal
+*.db-shm
+*.lock
+
+# Environment & local credentials
+.env
+.env.*
+*.secrets
+*.key
+
+# Local test & coverage caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local logs
+*.log
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Agent handoffs & local scratch notes
+HANDOFF*.txt
+HANDOFF*.md

@@ -1,0 +1,3460 @@
+#!/usr/bin/env python3
+"""omatokens-web: Local HTTP/JSON analytics backend for Token Meter Premium Analytics.
+
+Uses Python stdlib ThreadingHTTPServer (zero external dependencies).
+Read-only access to ~/.local/share/omarchy-tokens/tokens.db and
+~/.gemini/antigravity-cli/conversation_summaries.db.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import datetime as dt
+import fcntl
+import importlib.machinery
+import importlib.util
+import io
+import json
+import mimetypes
+import os
+import re
+import signal
+import sqlite3
+import statistics
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+SCRIPT_PATH = Path(__file__).resolve()
+REPO_DIR = SCRIPT_PATH.parent.parent
+BIN_OMATOKENS = SCRIPT_PATH.parent / "omatokens"
+DEFAULT_WEB_DIR = REPO_DIR / "web"
+
+HOME = Path.home()
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share"))
+DATA_DIR = XDG_DATA / "omarchy-tokens"
+PID_PATH = DATA_DIR / "web.pid"
+LOCK_PATH = DATA_DIR / "web.lock"
+
+AGY_DIR = Path(os.environ.get("AGY_DIR") or (HOME / ".gemini" / "antigravity-cli"))
+CONV_DB_PATH = AGY_DIR / "conversation_summaries.db"
+BRAIN_DIR = AGY_DIR / "brain"
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+
+
+def _load_omatokens_module() -> Any:
+    loader = importlib.machinery.SourceFileLoader("omatokens_core", str(BIN_OMATOKENS))
+    spec = importlib.util.spec_from_loader("omatokens_core", loader)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load {BIN_OMATOKENS}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+CORE = _load_omatokens_module()
+VERSION: str = getattr(CORE, "VERSION", "1.1.0")
+TOKENS_DB_PATH: Path = Path(getattr(CORE, "DB_PATH", DATA_DIR / "tokens.db"))
+CONFIG_PATH: Path = Path(getattr(CORE, "CONFIG_PATH", HOME / ".config" / "omarchy-tokens" / "config.json"))
+
+# In-memory LRU cache for parsed transcript.jsonl summaries: conv_id -> (mtime_ns, summary_dict)
+_TRANSCRIPT_CACHE_LOCK = threading.Lock()
+_TRANSCRIPT_CACHE: collections.OrderedDict[str, tuple[int, dict[str, Any]]] = collections.OrderedDict()
+_TRANSCRIPT_CACHE_MAX = 1024
+
+BENCHMARK_SOURCE_LABEL = "Curated reference / unverified"
+
+# Curated third-party benchmark index (matched in order, case-insensitive substring)
+# Tuple: (pattern, intelligence_index 0-100, coding_index 0-100, benchmark_source)
+MODEL_BENCHMARK_INDEX: tuple[tuple[str, int, int, str], ...] = (
+    ("gemini-4-argon", 84, 86, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-neon", 79, 83, BENCHMARK_SOURCE_LABEL),
+    ("gemini-pro-orchestrator-neon", 79, 83, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-carbon", 78, 82, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-tiered-xhigh", 80, 84, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-tiered-high", 77, 81, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-high", 76, 80, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen", 73, 77, BENCHMARK_SOURCE_LABEL),
+    ("gemini-3.8-flash", 64, 66, BENCHMARK_SOURCE_LABEL),
+    ("gemini-flash-worker", 64, 66, BENCHMARK_SOURCE_LABEL),
+    ("gemini-2.5-pro", 70, 72, BENCHMARK_SOURCE_LABEL),
+    ("gemini-pro", 70, 72, BENCHMARK_SOURCE_LABEL),
+    ("claude-opus", 82, 85, BENCHMARK_SOURCE_LABEL),
+    ("opus", 82, 85, BENCHMARK_SOURCE_LABEL),
+    ("claude-sonnet", 76, 82, BENCHMARK_SOURCE_LABEL),
+    ("sonnet", 76, 82, BENCHMARK_SOURCE_LABEL),
+    ("claude-haiku", 62, 64, BENCHMARK_SOURCE_LABEL),
+    ("haiku", 62, 64, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6.2", 83, 86, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6.1-sol", 81, 85, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6.1-terra", 71, 74, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6-luna", 75, 78, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6", 78, 81, BENCHMARK_SOURCE_LABEL),
+    ("codex-auto-review", 76, 83, BENCHMARK_SOURCE_LABEL),
+    ("codex", 77, 84, BENCHMARK_SOURCE_LABEL),
+    ("deepseek", 72, 76, BENCHMARK_SOURCE_LABEL),
+    ("nemotron", 68, 71, BENCHMARK_SOURCE_LABEL),
+    ("qwen", 69, 73, BENCHMARK_SOURCE_LABEL),
+    ("gpt-5", 74, 77, BENCHMARK_SOURCE_LABEL),
+    ("o3", 81, 83, BENCHMARK_SOURCE_LABEL),
+    ("o1", 75, 77, BENCHMARK_SOURCE_LABEL),
+)
+
+
+def _lookup_model_benchmark(model: str) -> tuple[int | None, int | None, str | None]:
+    """Return (intelligence_index, coding_index, benchmark_source) for a model name."""
+    ml = (model or "").lower()
+    if not ml or ml in ("unknown", "historical", "daily-aggregate") or "unsplit days" in ml:
+        return None, None, None
+    for pattern, intel, coding, source in MODEL_BENCHMARK_INDEX:
+        if pattern in ml:
+            return intel, coding, source
+    return None, None, None
+
+_SERVER_REF: ThreadingHTTPServer | None = None
+_ACTIVE_PORT = DEFAULT_PORT
+_ACTIVE_WEB_DIR = DEFAULT_WEB_DIR
+
+
+def _manual_task_summary(start: str, end: str, provider: str, account: str, model: str) -> list[dict[str, Any]]:
+    # Records have no account identity, so account-filtered attribution is unavailable.
+    if account and account.lower() != "all":
+        return []
+    path = DATA_DIR / "task-observations.jsonl"
+    groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+    try:
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    item = json.loads(line)
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("version") != 1 or item.get("source") != "manual":
+                        continue
+                    day, prov, mdl, category = (str(item[k]) for k in ("date", "provider", "model", "category"))
+                    if not (start <= day <= end) or (provider and provider.lower() != "all" and prov != provider) or (model and model.lower() != "all" and mdl != model):
+                        continue
+                    if item.get("outcome") not in ("success", "partial", "failure") or category not in ("coding", "review", "research", "writing", "other"):
+                        continue
+                    counts = [int(item[k]) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")]
+                    if any(x < 0 for x in counts) or not sum(counts):
+                        continue
+                    group = groups.setdefault((prov, mdl, category), {"provider": prov, "model": mdl, "category": category, "tasks": 0, "successes": 0, "tokens": 0, "est_api_usd": 0.0})
+                    group["tasks"] += 1
+                    group["successes"] += item["outcome"] == "success"
+                    group["tokens"] += sum(counts)
+                    group["est_api_usd"] += CORE._estimate_usd(prov, *counts, sum(counts), mdl)
+                except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    continue
+    except (OSError, UnicodeError):
+        return []
+    return sorted(groups.values(), key=lambda group: -group["tasks"])
+
+
+def _open_ro_db(path: Path) -> sqlite3.Connection | None:
+    if not path.exists():
+        return None
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _load_config_ro() -> dict[str, Any]:
+    cfg = dict(getattr(CORE, "DEFAULT_CONFIG", {}))
+    try:
+        if CONFIG_PATH.exists():
+            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+    except Exception:
+        pass
+    return cfg
+
+
+def _get_currency_and_rate(conn: sqlite3.Connection | None, cfg: dict[str, Any]) -> tuple[str, float]:
+    currency = str(cfg.get("currency", "USD")).upper()
+    rate = float(getattr(CORE, "DEFAULT_USD_BRL", 5.80))
+    if conn is not None:
+        try:
+            rate, _ = CORE.get_usd_brl_rate(conn, refresh=False)
+        except Exception:
+            pass
+    return currency, float(rate)
+
+
+def _period_bounds(period: str, custom_days: int = 14) -> tuple[str, str, str | None, str | None]:
+    """Return (start_date, end_date, prev_start_date, prev_end_date) in YYYY-MM-DD."""
+    p = (period or "week").lower()
+    today = dt.date.today()
+    if p == "day":
+        s = today
+        e = today
+        ps = today - dt.timedelta(days=1)
+        pe = ps
+    elif p == "week":
+        s = today - dt.timedelta(days=6)
+        e = today
+        ps = s - dt.timedelta(days=7)
+        pe = s - dt.timedelta(days=1)
+    elif p == "month":
+        s = today.replace(day=1)
+        e = today
+        prev_end = s - dt.timedelta(days=1)
+        ps = prev_end.replace(day=1)
+        pe = min(prev_end, ps + dt.timedelta(days=(e - s).days))
+    elif p == "year":
+        s = today.replace(month=1, day=1)
+        e = today
+        ps = s.replace(year=s.year - 1)
+        pe = e.replace(year=e.year - 1) if not (e.month == 2 and e.day == 29) else e.replace(year=e.year - 1, day=28)
+    elif p == "custom":
+        days = max(1, custom_days)
+        s = today - dt.timedelta(days=days - 1)
+        e = today
+        ps = s - dt.timedelta(days=days)
+        pe = s - dt.timedelta(days=1)
+    else:  # all
+        return "0000-00-00", "9999-12-31", None, None
+
+    return (
+        s.strftime("%Y-%m-%d"),
+        e.strftime("%Y-%m-%d"),
+        ps.strftime("%Y-%m-%d"),
+        pe.strftime("%Y-%m-%d"),
+    )
+
+
+def _build_where(
+    start_s: str,
+    end_s: str,
+    provider: str = "",
+    account: str = "",
+    model: str = "",
+    exclude_agg_models: bool = False,
+    exclude_prior: bool | None = None,
+) -> tuple[str, list[Any]]:
+    is_all = start_s == "0000-00-00" and end_s == "9999-12-31"
+    if exclude_prior is None:
+        exclude_prior = not is_all
+    clauses: list[str] = []
+    params: list[Any] = []
+    if not is_all:
+        clauses.extend(["date >= ?", "date <= ?"])
+        params.extend([start_s, end_s])
+    if exclude_prior:
+        clauses.append("date != 'prior'")
+    if provider and provider.lower() != "all":
+        clauses.append("provider = ?")
+        params.append(provider)
+    if account and account.lower() != "all":
+        clauses.append("account = ?")
+        params.append(account)
+    if model and model.lower() != "all":
+        clauses.append("model = ?")
+        params.append(model)
+    if exclude_agg_models:
+        clauses.append("model NOT IN ('all-models', 'historical')")
+    if not clauses:
+        clauses.append("1=1")
+    return " AND ".join(clauses), params
+
+
+def _resolve_period_bounds(
+    q: dict[str, str],
+    default_period: str = "week",
+    custom_days: int = 14,
+) -> tuple[str, str, str | None, str | None, bool, bool]:
+    """Return (start_date, end_date, prev_start, prev_end, in_progress, length_mismatch)."""
+    start_q = (q.get("start_date") or "").strip()
+    end_q = (q.get("end_date") or "").strip()
+    today = dt.date.today()
+    if start_q and end_q:
+        try:
+            sd = dt.datetime.strptime(start_q, "%Y-%m-%d").date()
+            ed = dt.datetime.strptime(end_q, "%Y-%m-%d").date()
+            if sd > ed:
+                sd, ed = ed, sd
+            span = (ed - sd).days + 1
+            pe = sd - dt.timedelta(days=1) if sd > dt.date.min else None
+            ps = pe - dt.timedelta(days=span - 1) if pe and pe.toordinal() >= span else None
+            in_progress = ed >= today
+            return (
+                sd.isoformat(),
+                ed.isoformat(),
+                ps.isoformat() if ps else None,
+                pe.isoformat() if ps else None,
+                in_progress,
+                False,
+            )
+        except ValueError:
+            pass
+
+    period = q.get("period", default_period)
+    s, e, ps, pe = _period_bounds(period, custom_days)
+    in_progress = e >= today.strftime("%Y-%m-%d") and s != "0000-00-00"
+    length_mismatch = False
+    if ps and pe and s != "0000-00-00":
+        try:
+            cur_days = (dt.datetime.strptime(e, "%Y-%m-%d").date() - dt.datetime.strptime(s, "%Y-%m-%d").date()).days + 1
+            prev_days = (dt.datetime.strptime(pe, "%Y-%m-%d").date() - dt.datetime.strptime(ps, "%Y-%m-%d").date()).days + 1
+            length_mismatch = cur_days != prev_days
+        except ValueError:
+            pass
+    return s, e, ps, pe, in_progress, length_mismatch
+
+
+def _format_small_cost(val: float, currency: str = "USD", usd_brl: float = 1.0) -> str:
+    """Format cost, returning '< US$ 0,01' or '< R$ 0,01' when 0 < abs(val) < 0.01."""
+    conv = val * usd_brl if currency.upper() == "BRL" else val
+    sym = "R$" if currency.upper() == "BRL" else "US$"
+    if 0 < abs(conv) < 0.01:
+        return f"< {sym} 0,01"
+    return f"{sym} {conv:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _delta_pct(cur: float, prev: float) -> float | None:
+    if prev <= 0:
+        return None
+    return round(((cur - prev) / prev) * 100.0, 1)
+
+
+def _parse_iso_dt(val: str) -> dt.datetime | None:
+    if not val:
+        return None
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return dt.datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def _summarize_transcript(conv_id: str) -> dict[str, Any] | None:
+    tpath = BRAIN_DIR / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tpath.exists():
+        return None
+    try:
+        st = tpath.stat()
+        mtime_ns = st.st_mtime_ns
+    except OSError:
+        return None
+
+    with _TRANSCRIPT_CACHE_LOCK:
+        cached = _TRANSCRIPT_CACHE.get(conv_id)
+        if cached is not None and cached[0] == mtime_ns:
+            _TRANSCRIPT_CACHE.move_to_end(conv_id)
+            return cached[1]
+
+    inp = 0
+    outp = 0
+    cread = 0
+    think_chars = 0
+    peak_ctx = 0
+    prev_ctx = 0
+    compactions = 0
+    models: set[str] = set()
+    latencies: list[float] = []
+    prev_ts: dt.datetime | None = None
+    planner_steps = 0
+    total_steps = 0
+    error_count = 0
+    last_model: str | None = None
+    fallback_date = dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
+    model_daily: dict[str, dict[str, list[int]]] = {}
+
+    try:
+        with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+
+                total_steps += 1
+                cur_ts = _parse_iso_dt(str(obj.get("created_at") or ""))
+                if cur_ts is not None and prev_ts is not None:
+                    diff = (cur_ts - prev_ts).total_seconds()
+                    if 0.0 < diff < 3600.0:
+                        latencies.append(diff)
+                if cur_ts is not None:
+                    prev_ts = cur_ts
+                    step_date = cur_ts.astimezone().strftime("%Y-%m-%d") if cur_ts.tzinfo else cur_ts.strftime("%Y-%m-%d")
+                else:
+                    step_date = fallback_date
+
+                m = str(obj.get("model") or "").strip()
+                if m:
+                    models.add(m)
+                    last_model = m
+                    bucket = model_daily.setdefault(m, {}).setdefault(step_date, [0, 0])
+                    bucket[0] += 1
+
+                if str(obj.get("status") or "").upper() == "ERROR":
+                    error_count += 1
+                    if last_model:
+                        bucket = model_daily.setdefault(last_model, {}).setdefault(step_date, [0, 0])
+                        bucket[1] += 1
+
+                if obj.get("type") == "PLANNER_RESPONSE":
+                    planner_steps += 1
+                    i_tok = int(obj.get("input_tokens") or 0)
+                    o_tok = int(obj.get("output_tokens") or 0)
+                    c_tok = int(obj.get("cache_read_tokens") or 0)
+                    inp += i_tok
+                    outp += o_tok
+                    cread += c_tok
+                    if i_tok > peak_ctx:
+                        peak_ctx = i_tok
+                    if prev_ctx > 10000 and i_tok > 0 and i_tok < prev_ctx * 0.6:
+                        compactions += 1
+                    if i_tok > 0:
+                        prev_ctx = i_tok
+                    th = obj.get("thinking")
+                    if isinstance(th, str) and th:
+                        think_chars += len(th)
+    except OSError:
+        return None
+
+    error_rate_pct = round(100.0 * error_count / total_steps, 2) if total_steps > 0 else None
+    summary = {
+        "planner_steps": planner_steps,
+        "total_steps": total_steps,
+        "error_count": error_count,
+        "error_rate_pct": error_rate_pct,
+        "input_tokens": inp,
+        "output_tokens": outp,
+        "cache_read_tokens": cread,
+        "total_tokens": inp + outp + cread,
+        "models_used": sorted(models),
+        "model_daily": model_daily,
+        "peak_context_tokens": peak_ctx,
+        "compaction_events": compactions,
+        "est_thinking_tokens": think_chars // 4,
+        "avg_step_latency_s": round(sum(latencies) / len(latencies), 2) if latencies else None,
+    }
+
+    with _TRANSCRIPT_CACHE_LOCK:
+        if len(_TRANSCRIPT_CACHE) >= _TRANSCRIPT_CACHE_MAX:
+            oldest_k = next(iter(_TRANSCRIPT_CACHE))
+            _TRANSCRIPT_CACHE.pop(oldest_k, None)
+        _TRANSCRIPT_CACHE[conv_id] = (mtime_ns, summary)
+
+    return summary
+
+
+def _collect_transcript_model_errors(start_s: str, end_s: str) -> dict[str, tuple[int, int]]:
+    """Aggregate (steps, error_count) per model from transcript.jsonl files within [start_s, end_s]."""
+    totals: dict[str, list[int]] = {}
+    if not BRAIN_DIR.is_dir():
+        return {}
+    for tpath in BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"):
+        conv_id = tpath.parent.parent.parent.name
+        summary = _summarize_transcript(conv_id)
+        if not summary:
+            continue
+        model_daily = summary.get("model_daily") or {}
+        for mdl, by_date in model_daily.items():
+            for d_str, counts in by_date.items():
+                if start_s <= d_str <= end_s:
+                    cur = totals.setdefault(mdl, [0, 0])
+                    cur[0] += int(counts[0])
+                    cur[1] += int(counts[1])
+    return {m: (v[0], v[1]) for m, v in totals.items() if v[0] > 0 or v[1] > 0}
+
+
+# ---------------------------------------------------------------------------
+# API Endpoint Handlers
+# ---------------------------------------------------------------------------
+
+def api_health() -> dict[str, Any]:
+    tokens_ok = False
+    conv_ok = False
+    last_collection_per_provider: dict[str, Any] = {}
+    recent_failures: list[dict[str, Any]] = []
+    divergences: list[dict[str, Any]] = []
+    now_ts = dt.datetime.now().timestamp()
+
+    c1 = _open_ro_db(TOKENS_DB_PATH)
+    if c1 is not None:
+        try:
+            c1.execute("SELECT 1").fetchone()
+            tokens_ok = True
+            # Last collection per provider from provider_meta + samples
+            providers_health: list[dict[str, Any]] = []
+            try:
+                meta_rows = {
+                    str(mr["provider"]): {"name": str(mr["name"] or mr["provider"]), "updated_at": mr["updated_at"]}
+                    for mr in c1.execute("SELECT provider, name, updated_at FROM provider_meta").fetchall()
+                }
+                rows = c1.execute(
+                    "SELECT provider, MAX(ts) AS last_ts, MAX(date) AS last_date, COUNT(*) AS cnt FROM samples GROUP BY provider"
+                ).fetchall()
+                samp_map = {str(r["provider"]): r for r in rows}
+                for prov in sorted(set(meta_rows.keys()) | set(samp_map.keys())):
+                    r = samp_map.get(prov)
+                    mr = meta_rows.get(prov, {})
+                    last_sample_ts = r["last_ts"] if r else None
+                    sync_ts = mr.get("updated_at") or last_sample_ts
+                    lag_s: float | None = None
+                    if sync_ts is not None:
+                        try:
+                            lag_s = round(max(0.0, now_ts - float(sync_ts)), 1)
+                        except (TypeError, ValueError):
+                            dt_obj = _parse_iso_dt(str(sync_ts))
+                            if dt_obj is not None:
+                                lag_s = round(max(0.0, now_ts - dt_obj.timestamp()), 1)
+                    cnt = int(r["cnt"] or 0) if r else 0
+                    last_collection_per_provider[prov] = {
+                        "last_ts": sync_ts,
+                        "last_sample_ts": last_sample_ts,
+                        "last_date": str(r["last_date"] or "") if r else "",
+                        "sample_count": cnt,
+                        "lag_seconds": lag_s,
+                    }
+                    providers_health.append({
+                        "provider": prov,
+                        "name": mr.get("name", prov),
+                        "last_sync": sync_ts,
+                        "last_sample_ts": last_sample_ts,
+                        "sample_count": cnt,
+                        "lag_seconds": lag_s,
+                    })
+            except Exception:
+                pass
+
+            # Divergences between samples and daily_totals (last 7 days)
+            try:
+                cutoff = (dt.date.today() - dt.timedelta(days=7)).strftime("%Y-%m-%d")
+                div_rows = c1.execute(
+                    """
+                    SELECT d.date, d.provider,
+                           SUM(d.total_tokens) AS daily_tok,
+                           COALESCE(s.sample_tok, 0) AS sample_tok
+                    FROM daily_totals d
+                    LEFT JOIN (
+                        SELECT date, provider, SUM(total_tokens) AS sample_tok
+                        FROM samples
+                        WHERE date >= ?
+                        GROUP BY date, provider
+                    ) s ON d.date = s.date AND d.provider = s.provider
+                    WHERE d.date >= ? AND d.date != 'prior'
+                    GROUP BY d.date, d.provider
+                    HAVING ABS(daily_tok - sample_tok) > 0
+                    ORDER BY d.date DESC
+                    LIMIT 20
+                    """,
+                    (cutoff, cutoff),
+                ).fetchall()
+                for r in div_rows:
+                    dtok = int(r["daily_tok"] or 0)
+                    stok = int(r["sample_tok"] or 0)
+                    divergences.append({
+                        "date": str(r["date"]),
+                        "provider": str(r["provider"]),
+                        "daily_total_tokens": dtok,
+                        "samples_total_tokens": stok,
+                        "delta": dtok - stok,
+                    })
+            except Exception:
+                pass
+        except Exception as exc:
+            recent_failures.append({"source": "tokens.db", "error": str(exc)})
+        finally:
+            c1.close()
+    c2 = _open_ro_db(CONV_DB_PATH)
+    if c2 is not None:
+        try:
+            c2.execute("SELECT 1").fetchone()
+            conv_ok = True
+        except Exception as exc:
+            recent_failures.append({"source": "conv.db", "error": str(exc)})
+        finally:
+            c2.close()
+    return {
+        "status": "ok",
+        "version": VERSION,
+        "pid": os.getpid(),
+        "port": _ACTIVE_PORT,
+        "tokens_db_ok": tokens_ok,
+        "conv_db_ok": conv_ok,
+        "providers": providers_health,
+        "last_collection_per_provider": last_collection_per_provider,
+        "recent_failures": recent_failures,
+        "divergences": divergences,
+        "updated_at": dt.datetime.now().isoformat(),
+    }
+
+
+def api_filters() -> dict[str, Any]:
+    cfg = _load_config_ro()
+    aliases = cfg.get("account_aliases") or {}
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        currency, usd_brl = _get_currency_and_rate(conn, cfg)
+        acct_rows = conn.execute(
+            """SELECT provider, account FROM daily_totals
+               UNION SELECT provider, account FROM quota_snapshots
+               UNION SELECT provider, account FROM account_limits
+               ORDER BY provider, account"""
+        ).fetchall()
+        providers = sorted({str(r["provider"]) for r in acct_rows})
+        accounts = [
+            {
+                "provider": str(r["provider"]),
+                "account": str(r["account"]),
+                "alias": str(aliases.get(f"{r['provider']}:{r['account']}", "")),
+            }
+            for r in acct_rows
+        ]
+        models = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT model FROM daily_totals WHERE model NOT IN ('all-models', 'historical') ORDER BY model"
+            ).fetchall()
+        ]
+        dr = conn.execute(
+            "SELECT MIN(date) AS min_d, MAX(date) AS max_d FROM daily_totals WHERE date != 'prior'"
+        ).fetchone()
+        return {
+            "status": "ok",
+            "providers": providers,
+            "accounts": accounts,
+            "models": models,
+            "date_range": {"min": dr["min_d"] if dr else None, "max": dr["max_d"] if dr else None},
+            "currency": currency,
+            "usd_brl": usd_brl,
+        }
+    finally:
+        conn.close()
+
+
+def _aggregate_totals(
+    conn: sqlite3.Connection,
+    start_s: str,
+    end_s: str,
+    provider: str = "",
+    account: str = "",
+    model: str = "",
+) -> dict[str, Any]:
+    where, params = _build_where(start_s, end_s, provider, account, model)
+    rows = conn.execute(
+        f"""
+        SELECT provider, model,
+               SUM(input_tokens) AS input_tokens,
+               SUM(output_tokens) AS output_tokens,
+               SUM(cache_read_tokens) AS cache_read_tokens,
+               SUM(cache_creation_tokens) AS cache_creation_tokens,
+               SUM(total_tokens) AS total_tokens
+        FROM daily_totals
+        WHERE {where}
+        GROUP BY provider, model
+        """,
+        params,
+    ).fetchall()
+
+    inp = outp = cread = ccreate = tot = 0
+    usd = 0.0
+    by_prov: dict[str, int] = {}
+    by_model: dict[str, int] = {}
+    for r in rows:
+        p = str(r["provider"])
+        m = str(r["model"])
+        ri = int(r["input_tokens"] or 0)
+        ro = int(r["output_tokens"] or 0)
+        rc = int(r["cache_read_tokens"] or 0)
+        rk = int(r["cache_creation_tokens"] or 0)
+        rt = int(r["total_tokens"] or 0)
+        inp += ri
+        outp += ro
+        cread += rc
+        ccreate += rk
+        tot += rt
+        usd += CORE._estimate_usd(p, ri, ro, rc, rk, rt, m)
+        by_prov[p] = by_prov.get(p, 0) + rt
+        if m not in ("all-models", "historical", "daily-aggregate"):
+            by_model[m] = by_model.get(m, 0) + rt
+
+    cache_denom = inp + cread
+    cache_hit_pct = round(100.0 * cread / cache_denom, 1) if cache_denom > 0 else 0.0
+    top_provider = max(by_prov.items(), key=lambda x: x[1])[0] if by_prov else None
+    top_model = max(by_model.items(), key=lambda x: x[1])[0] if by_model else None
+
+    return {
+        "input_tokens": inp,
+        "output_tokens": outp,
+        "cache_read_tokens": cread,
+        "cache_creation_tokens": ccreate,
+        "total_tokens": tot,
+        "est_api_usd": round(usd, 2),
+        "est_api_usd_raw": usd,
+        "cache_hit_pct": cache_hit_pct,
+        "top_provider": top_provider,
+        "top_model": top_model,
+    }
+
+
+def _comparison(
+    current: dict[str, Any], previous: dict[str, Any],
+    start: str, end: str, prev_start: str, prev_end: str,
+) -> dict[str, Any]:
+    return {
+        "current": current,
+        "previous": previous,
+        "current_label": f"{start} → {end}",
+        "previous_label": f"{prev_start} → {prev_end}",
+    }
+
+
+def api_overview(q: dict[str, str]) -> dict[str, Any]:
+    period = q.get("period", "week")
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+
+    cfg = _load_config_ro()
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        currency, usd_brl = _get_currency_and_rate(conn, cfg)
+        custom_days = int(cfg.get("custom_days", 14))
+        start_s, end_s, prev_s, prev_e, in_progress, length_mismatch = _resolve_period_bounds(q, "week", custom_days)
+        compare = q.get("compare", "1") == "1"
+
+        cur = _aggregate_totals(conn, start_s, end_s, provider, account, model)
+        prev = _aggregate_totals(conn, prev_s, prev_e, provider, account, model) if (compare and prev_s and prev_e) else None
+
+        def account_totals(first: str, last: str) -> dict[tuple[str, str], dict[str, Any]]:
+            clause, args = _build_where(first, last, provider, account, model)
+            result: dict[tuple[str, str], dict[str, Any]] = {}
+            for row in conn.execute(f"SELECT provider, account, model, SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens), SUM(total_tokens) FROM daily_totals WHERE {clause} GROUP BY provider, account, model", args):
+                prov, acct, mdl = str(row[0]), str(row[1]), str(row[2])
+                ri, ro, rc, rk, total = (int(v or 0) for v in row[3:8])
+                entry = result.setdefault((prov, acct), {"tokens": 0, "est_api_usd": 0.0})
+                entry["tokens"] += total
+                entry["est_api_usd"] += CORE._estimate_usd(prov, ri, ro, rc, rk, total, mdl)
+            return result
+
+        account_current = account_totals(start_s, end_s)
+        account_previous = account_totals(prev_s, prev_e) if compare and prev_s and prev_e and not length_mismatch else {}
+        account_comparison = []
+        for prov, acct in sorted(set(account_current) | set(account_previous)):
+            current = account_current.get((prov, acct), {"tokens": 0, "est_api_usd": 0.0})
+            previous = account_previous.get((prov, acct), {"tokens": 0, "est_api_usd": 0.0}) if compare and prev_s and prev_e and not length_mismatch else None
+            account_comparison.append({"provider": prov, "account": acct, "current": current, "previous": previous})
+        account_comparison.sort(key=lambda entry: -entry["current"]["tokens"])
+
+        _prev_active = _prev_window = 0
+        if prev and prev_s and prev_e:
+            _pw, _pp = _build_where(prev_s, prev_e, provider, account, model)
+            _prev_active = int(conn.execute(f"SELECT COUNT(DISTINCT date) FROM daily_totals WHERE {_pw} AND total_tokens > 0", _pp).fetchone()[0] or 0)
+            _prev_window = (dt.date.fromisoformat(prev_e) - dt.date.fromisoformat(prev_s)).days + 1
+
+        # Standard summary windows (respecting provider/account/model filters)
+        d_s, d_e, _, _ = _period_bounds("day")
+        w_s, w_e, _, _ = _period_bounds("week")
+        m_s, m_e, _, _ = _period_bounds("month")
+        a_s, a_e, _, _ = _period_bounds("all")
+
+        day_agg = _aggregate_totals(conn, d_s, d_e, provider, account, model)
+        week_agg = _aggregate_totals(conn, w_s, w_e, provider, account, model)
+        month_agg = _aggregate_totals(conn, m_s, m_e, provider, account, model)
+        all_agg = _aggregate_totals(conn, a_s, a_e, provider, account, model)
+
+        today_s = d_s
+        week_start_s = w_s
+        quotas = CORE.compute_quotas(conn, today_s, week_start_s)
+        if provider and provider.lower() != "all":
+            quotas = [qt for qt in quotas if qt.get("provider") == provider]
+        if account and account.lower() != "all":
+            quotas = [qt for qt in quotas if qt.get("account") == account]
+
+        # Recent 14-day trend for overview mini/main chart
+        t_start = (dt.date.today() - dt.timedelta(days=13)).strftime("%Y-%m-%d")
+        t_where, t_params = _build_where(t_start, today_s, provider, account, model)
+        trend_rows = conn.execute(
+            f"SELECT date, SUM(total_tokens) AS tokens FROM daily_totals WHERE {t_where} GROUP BY date ORDER BY date",
+            t_params,
+        ).fetchall()
+        by_date = {str(r["date"]): int(r["tokens"] or 0) for r in trend_rows}
+        recent_trend = []
+        cur_d = dt.datetime.strptime(t_start, "%Y-%m-%d").date()
+        end_d = dt.date.today()
+        while cur_d <= end_d:
+            ds = cur_d.strftime("%Y-%m-%d")
+            recent_trend.append({"date": ds, "label": ds[5:], "tokens": by_date.get(ds, 0)})
+            cur_d += dt.timedelta(days=1)
+
+        # Quota snapshot_count, sample_count, and ETA range
+        now_ts = dt.datetime.now().timestamp()
+        s_where, s_params = _build_where(start_s, end_s, provider, account, model)
+        try:
+            sample_count = int(conn.execute(f"SELECT COUNT(*) FROM samples WHERE {s_where}", s_params).fetchone()[0] or 0)
+        except Exception:
+            sample_count = 0
+        try:
+            snapshot_count = int(conn.execute("SELECT COUNT(*) FROM quota_snapshots").fetchone()[0] or 0)
+        except Exception:
+            snapshot_count = 0
+
+        # Period metadata & median daily tokens
+        period_labels = {"day": "Hoje", "week": "Últimos 7 dias", "month": "Este mês", "year": "Este ano", "all": "Todo o histórico"}
+        period_label = period_labels.get(period.lower(), f"{start_s} → {end_s}")
+        try:
+            cur_days = (dt.datetime.strptime(end_s, "%Y-%m-%d").date() - dt.datetime.strptime(start_s, "%Y-%m-%d").date()).days + 1 if start_s != "0000-00-00" else len(by_date)
+        except ValueError:
+            cur_days = 0
+        try:
+            prev_days = (dt.datetime.strptime(prev_e, "%Y-%m-%d").date() - dt.datetime.strptime(prev_s, "%Y-%m-%d").date()).days + 1 if (prev_s and prev_e) else 0
+        except ValueError:
+            prev_days = 0
+        non_zero_days = sorted(v for v in by_date.values() if v > 0)
+        median_daily_tokens = non_zero_days[len(non_zero_days) // 2] if non_zero_days else 0
+        try:
+            last_col_row = conn.execute("SELECT MAX(ts) AS last_ts FROM samples").fetchone()
+            last_collection_ts = last_col_row["last_ts"] if last_col_row else None
+        except Exception:
+            last_collection_ts = None
+        # Historic aggregate rows lack per-model attribution; the schema does not
+        # record provenance for every other row, so never claim they are measured.
+        quality_where, quality_params = _build_where(start_s, end_s, provider, account, model)
+        quality_row = conn.execute(
+            f"SELECT COALESCE(SUM(total_tokens),0), COALESCE(SUM(CASE WHEN model IN ('historical','daily-aggregate','all-models','unknown') THEN total_tokens ELSE 0 END),0) FROM daily_totals WHERE {quality_where}",
+            quality_params,
+        ).fetchone()
+        quality_total, unsplit_tokens = int(quality_row[0]), int(quality_row[1])
+        sample_total = int(conn.execute(f"SELECT COALESCE(SUM(total_tokens),0) FROM samples WHERE {quality_where}", quality_params).fetchone()[0])
+        data_quality = {
+            "total_tokens": quality_total,
+            "unsplit_tokens": unsplit_tokens,
+            "unsplit_share_pct": round(100 * unsplit_tokens / quality_total, 1) if quality_total else None,
+            "token_provenance": "mixed_or_unknown",
+            "cost_provenance": "estimated_api_equivalent",
+            "last_sample_ts": last_collection_ts,
+            "sample_tokens": sample_total,
+            "sample_minus_daily_tokens": sample_total - quality_total,
+        }
+        attribution_coverage = {
+            "linked_tokens": 0,
+            "linked_sessions": 0,
+            "total_sessions": 0,
+            "coverage_known": False,
+        }
+
+        for qt in quotas:
+            pct = float(qt.get("percent") or 0.0)
+            qt["snapshot_count"] = snapshot_count
+            qt["sample_count"] = sample_count
+            eta_min_ts: float | None = None
+            eta_max_ts: float | None = None
+            eta_label: str | None = None
+            resets_in_s = qt.get("resets_in_seconds")
+            if 0.0 < pct < 1.0:
+                burn_per_h = float(qt.get("burn_pct_per_hour") or 0.0)
+                if burn_per_h > 0:
+                    rem_pct = (1.0 - pct) * 100.0
+                    hours_left = rem_pct / burn_per_h
+                    eta_min_ts = round(now_ts + hours_left * 0.85 * 3600.0)
+                    eta_max_ts = round(now_ts + hours_left * 1.15 * 3600.0)
+                    eta_label = f"~{hours_left:.1f}h"
+            qt["eta_min_ts"] = eta_min_ts
+            qt["eta_max_ts"] = eta_max_ts
+            qt["eta_label"] = eta_label
+
+        # Alerts (percent >= 80% or ETA < reset)
+        alerts: list[dict[str, Any]] = []
+        high_thresh = int(cfg.get("high_token_threshold", 50_000_000))
+        try:
+            _b_s = (dt.date.today() - dt.timedelta(days=14)).strftime("%Y-%m-%d")
+            _b_e = (dt.date.today() - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+            _bw, _bp = _build_where(_b_s, _b_e, provider, account, model)
+            _vals = sorted(int(r[0] or 0) for r in conn.execute(
+                f"SELECT SUM(total_tokens) FROM daily_totals WHERE {_bw} GROUP BY date", _bp).fetchall() if (r[0] or 0) > 0)
+            if len(_vals) >= 3:
+                high_thresh = max(high_thresh, int(2.0 * _vals[len(_vals) // 2]))
+        except Exception:
+            pass
+        if day_agg["total_tokens"] >= high_thresh:
+            alerts.append({
+                "severity": "warning",
+                "type": "high_daily_usage",
+                "title": "High daily token volume",
+                "message": f"Today's usage ({day_agg['total_tokens']:,}) exceeded dynamic threshold ({high_thresh:,} = 2x median of last 14 days).",
+            })
+        for qt in quotas:
+            pct = float(qt.get("percent") or 0.0)
+            eta_max = qt.get("eta_max_ts")
+            resets_s = qt.get("resets_in_seconds")
+            eta_before_reset = (
+                eta_max is not None
+                and resets_s is not None
+                and (eta_max - now_ts) < float(resets_s)
+            )
+            if pct >= 0.90:
+                alerts.append({
+                    "severity": "critical",
+                    "type": "quota_critical",
+                    "title": f"{qt['provider']} {qt['label']} critical ({pct*100:.0f}%)",
+                    "message": f"Account {qt['account']} resets in {qt.get('resets_in') or 'unknown'}.",
+                })
+            elif pct >= 0.80 or eta_before_reset:
+                alerts.append({
+                    "severity": "warning",
+                    "type": "quota_high" if pct >= 0.80 else "quota_eta_before_reset",
+                    "title": f"{qt['provider']} {qt['label']} high ({pct*100:.0f}%)",
+                    "message": f"Account {qt['account']} resets in {qt.get('resets_in') or 'unknown'}.",
+                })
+
+        return {
+            "status": "ok",
+            "period": period,
+            "period_label": period_label,
+            "start": start_s,
+            "end": end_s,
+            "current_period_days": cur_days,
+            "prev_period_days": prev_days,
+            "prev_period_total": prev["total_tokens"] if prev else None,
+            "median_daily_tokens": median_daily_tokens,
+            "last_collection_ts": last_collection_ts,
+            "attribution_coverage": attribution_coverage,
+            "data_quality": data_quality,
+            "account_comparison": account_comparison,
+            "manual_task_summary": _manual_task_summary(start_s, end_s, provider, account, model),
+            "in_progress": in_progress,
+            "length_mismatch": length_mismatch,
+            "currency": currency,
+            "usd_brl": usd_brl,
+            "snapshot_count": snapshot_count,
+            "sample_count": sample_count,
+            "provenance": {
+                "tokens": "calculado",
+                "costs": "estimado",
+                "quotas": "medido",
+            },
+            "totals": cur,
+            "comparison": _comparison(cur, prev, start_s, end_s, prev_s, prev_e) if prev and q.get("compare") == "1" else None,
+            "deltas": {
+                "prev_start": prev_s,
+                "prev_end": prev_e,
+                "prev_tokens": prev["total_tokens"] if prev else None,
+                "prev_active_days": _prev_active,
+                "prev_window_days": _prev_window,
+                "base_partial": bool(prev and _prev_window and _prev_active < 0.6 * _prev_window),
+                "tokens_delta_pct": _delta_pct(cur["total_tokens"], prev["total_tokens"]) if prev else None,
+                "prev_est_api_usd": prev["est_api_usd"] if prev else None,
+                "cost_delta_pct": _delta_pct(cur["est_api_usd_raw"], prev["est_api_usd_raw"]) if prev else None,
+            },
+            "summary_windows": {
+                "day": day_agg,
+                "week": week_agg,
+                "month": month_agg,
+                "all": all_agg,
+            },
+            "recent_trend": recent_trend,
+            "quotas": quotas,
+            "alerts": alerts,
+            "updated_at": dt.datetime.now().isoformat(),
+        }
+    finally:
+        conn.close()
+
+
+def _value_score(
+    cost_per_m: float,
+    quota_pct_per_m: float | None,
+    intel: float | None,
+    err_pct: float | None,
+) -> tuple[int, float | None, str, dict[str, int]]:
+    """Value = 35% price + 25% quota burn + 40% quality (AA intelligence penalised by step errors).
+    If quota_pct_per_m is unavailable, quota_score falls back to price_score (60% price + 40% quality).
+    Returns (score, quality_adjusted, confidence, components)."""
+    price_score = 100.0 / (1.0 + (max(0.0, cost_per_m) / 0.55) ** 1.15)
+    if quota_pct_per_m is not None and quota_pct_per_m >= 0.0:
+        quota_score = 100.0 / (1.0 + (max(0.0, float(quota_pct_per_m)) / 0.28) ** 1.10)
+    else:
+        quota_score = price_score
+    if intel is None:
+        q_adj = None
+        q_norm = 50.0
+        conf = "low"
+    else:
+        err = max(0.0, min(20.0, float(err_pct or 0.0)))
+        q_adj = round(float(intel) * (1.0 - 2.0 * err / 100.0), 1)
+        q_norm = max(0.0, min(100.0, (q_adj - 30.0) / 60.0 * 100.0))
+        # Curated indices and estimated prices are not verified task outcomes.
+        conf = "low"
+    total = int(round(0.35 * price_score + 0.25 * quota_score + 0.40 * q_norm))
+    comps = {"price": int(round(price_score)), "quota": int(round(quota_score)), "quality": int(round(q_norm))}
+    return total, q_adj, conf, comps
+
+
+def api_models(q: dict[str, str]) -> dict[str, Any]:
+    period = q.get("period", "week")
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+    role_filter = (q.get("role") or "").strip().lower()
+
+    cfg = _load_config_ro()
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        currency, usd_brl = _get_currency_and_rate(conn, cfg)
+        start_s, end_s, _, _, in_progress, length_mismatch = _resolve_period_bounds(q, "week", int(cfg.get("custom_days", 14)))
+        today_s = dt.date.today().strftime("%Y-%m-%d")
+        known_timed_tokens: int | None = None
+        daily_total_tokens: int | None = None
+        reconciliation_delta: int | None = None
+        prior_block: dict[str, Any] | None = None
+        week_s = (dt.date.today() - dt.timedelta(days=6)).strftime("%Y-%m-%d")
+        all_quotas = CORE.compute_quotas(conn, today_s, week_s)
+        quotas = [
+            qt for qt in all_quotas
+            if (not provider or provider.lower() == "all" or str(qt.get("provider") or "") == provider)
+            and (not account or account.lower() == "all" or str(qt.get("account") or "") == account)
+        ]
+
+        where, params = _build_where(start_s, end_s, provider, account, model, exclude_agg_models=True)
+        rows = conn.execute(
+            f"""
+            SELECT provider,
+                   CASE WHEN model = 'daily-aggregate' THEN provider || ' (unsplit days)' ELSE model END AS model,
+                   SUM(input_tokens) AS input_tokens,
+                   SUM(output_tokens) AS output_tokens,
+                   SUM(cache_read_tokens) AS cache_read_tokens,
+                   SUM(cache_creation_tokens) AS cache_creation_tokens,
+                   SUM(total_tokens) AS total_tokens
+            FROM daily_totals
+            WHERE {where}
+            GROUP BY provider, CASE WHEN model = 'daily-aggregate' THEN provider || ' (unsplit days)' ELSE model END
+            HAVING total_tokens > 0
+            ORDER BY total_tokens DESC
+            """,
+            params,
+        ).fetchall()
+
+        total_period_tok = sum(int(r["total_tokens"] or 0) for r in rows)
+        err_stats = _collect_transcript_model_errors(start_s, end_s)
+
+        sample_counts: dict[tuple[str, str], int] = {}
+        try:
+            s_where, s_params = _build_where(start_s, end_s, provider, account, model, exclude_agg_models=True)
+            s_rows = conn.execute(
+                f"SELECT provider, model, COUNT(*) AS cnt FROM samples WHERE {s_where} GROUP BY provider, model",
+                s_params,
+            ).fetchall()
+            for sr in s_rows:
+                sample_counts[(str(sr["provider"]), str(sr["model"]))] = int(sr["cnt"] or 0)
+        except Exception:
+            pass
+
+        models_out: list[dict[str, Any]] = []
+
+        for r in rows:
+            prov = str(r["provider"])
+            mdl = str(r["model"])
+            inp = int(r["input_tokens"] or 0)
+            outp = int(r["output_tokens"] or 0)
+            cread = int(r["cache_read_tokens"] or 0)
+            ccreate = int(r["cache_creation_tokens"] or 0)
+            tot = int(r["total_tokens"] or 0)
+
+            (r_in, _r_out, r_cr, _r_cc), role_hint, is_generic_rate = CORE._model_pricing_and_role_meta(prov, mdl)
+            usd = CORE._estimate_usd(prov, inp, outp, cread, ccreate, tot, mdl)
+            cache_denom = inp + cread
+            cache_hit_pct = round(100.0 * cread / cache_denom, 1) if cache_denom > 0 else 0.0
+            cache_savings = (cread * (r_in - r_cr)) / 1_000_000.0 if (cread > 0 and r_in > r_cr) else 0.0
+            cost_per_m = round(usd / (tot / 1_000_000.0), 3) if tot > 0 else 0.0
+            cost_per_task_usd = round(cost_per_m * 0.2, 4)
+
+            matched_q = CORE._match_quota_for_model(prov, mdl, quotas)
+            if matched_q is not None and matched_q.get("tokens_per_1pct"):
+                base_t_per_1 = float(matched_q["tokens_per_1pct"])
+                base_pct_per_m = 1_000_000.0 / base_t_per_1
+                ref_cost = matched_q.get("avg_cost_per_m")
+                if ref_cost is not None and float(ref_cost) > 0.0 and cost_per_m > 0.0:
+                    weight = max(0.15, min(8.0, cost_per_m / float(ref_cost)))
+                    quota_pct_per_m: float | None = round(base_pct_per_m * weight, 4)
+                    t_per_1: int | None = int(round(1_000_000.0 / quota_pct_per_m)) if quota_pct_per_m > 0 else int(base_t_per_1)
+                else:
+                    quota_pct_per_m = round(base_pct_per_m, 4)
+                    t_per_1 = int(base_t_per_1)
+                quota_label: str | None = str(matched_q.get("label") or "")
+            else:
+                quota_pct_per_m = None
+                t_per_1 = None
+                quota_label = None
+
+            eff_score = CORE._compute_efficiency_score(cost_per_m, cache_hit_pct, quota_pct_per_m)
+            if eff_score >= 78:
+                eff_tier = "high"
+            elif eff_score >= 55:
+                eff_tier = "medium"
+            else:
+                eff_tier = "low"
+
+            intel_idx, coding_idx, bench_src = _lookup_model_benchmark(mdl)
+            if mdl in err_stats and err_stats[mdl][0] > 0:
+                err_steps, err_cnt = err_stats[mdl]
+                error_count: int | None = err_cnt
+                error_steps: int | None = err_steps
+                error_rate_pct: float | None = round(100.0 * err_cnt / err_steps, 2)
+                error_prov = "transcript.jsonl (status == ERROR, attributed via preceding model step)"
+            else:
+                error_count = None
+                error_steps = None
+                error_rate_pct = None
+                error_prov = "Unavailable (no transcript.jsonl steps)"
+
+            eff_score, quality_adj, score_conf, score_comps = _value_score(cost_per_m, quota_pct_per_m, intel_idx, error_rate_pct)
+            eff_tier = "high" if eff_score >= 70 else ("medium" if eff_score >= 50 else "low")
+
+            if role_filter and role_filter != "all" and role_hint.lower() != role_filter:
+                continue
+            if tot <= 0:
+                continue
+
+            models_out.append({
+                "provider": prov,
+                "model": mdl,
+                "input_tokens": inp,
+                "output_tokens": outp,
+                "cache_read_tokens": cread,
+                "cache_creation_tokens": ccreate,
+                "total_tokens": tot,
+                "share_pct": round(100.0 * tot / total_period_tok, 1) if total_period_tok > 0 else 0.0,
+                "est_api_usd": round(usd, 2),
+                "cache_hit_pct": cache_hit_pct,
+                "cache_hit_rate": cache_hit_pct,
+                "cache_savings_usd": round(cache_savings, 2),
+                "sample_count": sample_counts.get((prov, mdl), 0),
+                "tokens_per_session": None,
+                "is_generic_rate": is_generic_rate,
+                "rate_table_version": CORE.RATE_TABLE_VERSION,
+                "rate_table_source": CORE.RATE_TABLE_SOURCE,
+                "cost_per_m": cost_per_m,
+                "cost_per_task_usd": cost_per_task_usd,
+                "cost_per_task_def": "0.2M tokens/task * cost_per_m",
+                "efficiency_formula": {
+                    "name": "value_score_v3",
+                    "weights": {"price": 0.35, "quota_burn": 0.25, "quality": 0.40},
+                    "quality": "AA intelligence x (1 - 2 x step_error_rate), capped at 20% error",
+                    "quota_burn": "100 / (1 + (quota_pct_per_m / 0.28)^1.10); fallback to price_score when unavailable",
+                    "missing_handling": "quality=50 neutral when no benchmark (confidence=low)",
+                    "cache_hit": "not scored separately (already inside effective cost_per_m)",
+                },
+                "cost_per_ok_task_usd": (round(cost_per_task_usd / max(0.5, 1.0 - min(50.0, error_rate_pct or 0.0) / 100.0), 4) if cost_per_task_usd is not None else None),
+                "quality_adjusted": quality_adj,
+                "score_confidence": score_conf,
+                "score_components": score_comps,
+                "quota_pct_per_m": quota_pct_per_m,
+                "tokens_per_1pct": t_per_1,
+                "quota_label": quota_label,
+                "quota_pct_meta": {
+                    "window": matched_q.get("window") if matched_q else None,
+                    "plan": matched_q.get("label") if matched_q else None,
+                    "account": matched_q.get("account") if matched_q else None,
+                    "mode": "observed_weighted" if matched_q else "unavailable",
+                },
+                "efficiency_score": eff_score,
+                "efficiency_tier": eff_tier,
+                "recommended_for": role_hint,
+                "error_count": error_count,
+                "error_failures": error_count,
+                "error_steps": error_steps,
+                "evaluated_steps": error_steps,
+                "error_rate_pct": error_rate_pct,
+                "error_provenance": error_prov,
+                "intelligence_index": intel_idx,
+                "coding_index": coding_idx,
+                "benchmark_source": bench_src,
+                "benchmark_meta": {
+                    "intelligence_index": intel_idx,
+                    "coding_index": coding_idx,
+                    "source": bench_src,
+                    "variant": mdl,
+                },
+            })
+
+        ranked_indices = sorted(
+            range(len(models_out)),
+            key=lambda i: (
+                -int(models_out[i]["efficiency_score"]),
+                float(models_out[i]["cost_per_m"]),
+                -int(models_out[i]["total_tokens"]),
+            ),
+        )
+        for rank, idx in enumerate(ranked_indices, start=1):
+            m_item = models_out[idx]
+            m_item["efficiency_rank"] = rank
+            tier = m_item["efficiency_tier"]
+            if rank == 1 and tier == "high":
+                m_item["efficiency_label"] = "Best Value"
+            elif tier == "high":
+                m_item["efficiency_label"] = "Good Value"
+            elif tier == "medium":
+                m_item["efficiency_label"] = "Balanced"
+            else:
+                m_item["efficiency_label"] = "Poor Value"
+
+        # Pareto frontier on (cost_per_m asc, quality_adjusted desc)
+        _cands = [m for m in models_out if m.get("quality_adjusted") is not None]
+        for m_item in models_out:
+            qa = m_item.get("quality_adjusted")
+            m_item["pareto"] = bool(qa is not None and not any(
+                o is not m_item and o["cost_per_m"] <= m_item["cost_per_m"] and o["quality_adjusted"] >= qa
+                and (o["cost_per_m"] < m_item["cost_per_m"] or o["quality_adjusted"] > qa)
+                for o in _cands
+            ))
+
+        # Daily series for top 8 models in the filtered set
+        top_names = [m["model"] for m in models_out[:8]]
+        daily_dates: list[str] = []
+        daily_series: dict[str, list[int]] = {name: [] for name in top_names}
+        if top_names:
+            d_where, d_params = _build_where(
+                start_s, end_s, provider, account, model, exclude_agg_models=True, exclude_prior=True
+            )
+            d_rows = conn.execute(
+                f"""
+                SELECT date,
+                       CASE WHEN model = 'daily-aggregate' THEN provider || ' (unsplit days)' ELSE model END AS model,
+                       SUM(total_tokens) AS tokens
+                FROM daily_totals
+                WHERE {d_where}
+                GROUP BY date, CASE WHEN model = 'daily-aggregate' THEN provider || ' (unsplit days)' ELSE model END
+                ORDER BY date
+                """,
+                d_params,
+            ).fetchall()
+            date_set = sorted({str(r["date"]) for r in d_rows})
+            # Cap to last 60 days for chart readability
+            daily_dates = date_set[-60:]
+            lookup: dict[tuple[str, str], int] = {
+                (str(r["date"]), str(r["model"])): int(r["tokens"] or 0) for r in d_rows
+            }
+            for name in top_names:
+                daily_series[name] = [lookup.get((d, name), 0) for d in daily_dates]
+
+        return {
+            "status": "ok",
+            "period": period,
+            "start": start_s,
+            "end": end_s,
+            "currency": currency,
+            "usd_brl": usd_brl,
+            "total_tokens": total_period_tok,
+            "models": models_out,
+            "daily_series": {
+                "dates": daily_dates,
+                "series": daily_series,
+            },
+            "benchmark_source": BENCHMARK_SOURCE_LABEL,
+            "error_provenance": "transcript.jsonl (status == ERROR, attributed via preceding model step)",
+            "updated_at": dt.datetime.now().isoformat(),
+        }
+    finally:
+        conn.close()
+
+
+def api_agents(q: dict[str, str]) -> dict[str, Any]:
+    period = q.get("period", "week")
+    try:
+        limit = min(300, max(10, int(q.get("limit", "100") or "100")))
+    except ValueError:
+        limit = 100
+    conn = _open_ro_db(CONV_DB_PATH)
+    if conn is None:
+        return {
+            "status": "ok",
+            "available": False,
+            "error": "conversation_summaries.db not found",
+            "sessions": [],
+            "summary": {},
+            "provenance": {},
+        }
+
+    try:
+        cfg = _load_config_ro()
+        start_s, end_s, _, _, _, _ = _resolve_period_bounds(q, "week", int(cfg.get("custom_days", 14)))
+        where_sql = "last_modified_time >= '1970-01-01'"
+        params: list[Any] = []
+        if start_s != "0000-00-00":
+            where_sql += " AND date(datetime(last_modified_time, 'localtime')) >= ? AND date(datetime(last_modified_time, 'localtime')) <= ?"
+            params.extend([start_s, end_s])
+
+        rows = conn.execute(
+            f"""
+            SELECT conversation_id, title, step_count, last_modified_time,
+                   workspace_uris, status, project_id, agent_name,
+                   parent_conversation_id, nesting_depth, killed, not_fully_idle
+            FROM conversation_summaries
+            WHERE {where_sql}
+            ORDER BY last_modified_time DESC
+            LIMIT ?
+            """,
+            [*params, limit],
+        ).fetchall()
+
+        parent_rows = conn.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall()
+        parent_map = {str(r["conversation_id"]): str(r["parent_id"]) for r in parent_rows}
+
+        sessions: list[dict[str, Any]] = []
+        agent_counts: dict[str, dict[str, int]] = {}
+        workspace_counts: dict[str, dict[str, int]] = {}
+        children_counts: dict[str, int] = {}
+
+        for r in rows:
+            cid = str(r["conversation_id"])
+            pid = str(r["parent_conversation_id"] or "") or parent_map.get(cid, "")
+            if pid:
+                children_counts[pid] = children_counts.get(pid, 0) + 1
+
+        for idx, r in enumerate(rows):
+            cid = str(r["conversation_id"])
+            pid = str(r["parent_conversation_id"] or "") or parent_map.get(cid, "")
+            aname = str(r["agent_name"] or "").strip() or ("coordinator/main" if not pid else "subagent")
+            depth = int(r["nesting_depth"] or 0)
+            steps = int(r["step_count"] or 0)
+
+            ws_raw = str(r["workspace_uris"] or "[]")
+            workspaces: list[str] = []
+            try:
+                parsed = json.loads(ws_raw)
+                if isinstance(parsed, list):
+                    workspaces = [str(u).replace("file://", "") for u in parsed if u]
+            except Exception:
+                pass
+            primary_ws = workspaces[0] if workspaces else (str(r["project_id"] or "") or "unassigned")
+            ws_label = Path(primary_ws).name if primary_ws.startswith("/") else primary_ws
+
+            # Enrich top 25 most recent sessions with transcript metadata
+            raw_meta = _summarize_transcript(cid) if idx < 25 else None
+            transcript_meta = (
+                {k: v for k, v in raw_meta.items() if k != "model_daily"}
+                if raw_meta is not None
+                else None
+            )
+
+            sessions.append({
+                "conversation_id": cid,
+                "title": str(r["title"] or "") or f"{aname} ({cid[:8]})",
+                "agent_name": aname,
+                "role_type": "subagent" if (pid or depth > 0) else "supervisor",
+                "parent_conversation_id": pid or None,
+                "nesting_depth": depth,
+                "children_count": children_counts.get(cid, 0),
+                "step_count": steps,
+                "workspace": primary_ws,
+                "project": ws_label,
+                "status": str(r["status"] or ""),
+                "last_modified_time": str(r["last_modified_time"] or ""),
+                "error_count": transcript_meta["error_count"] if transcript_meta else None,
+                "error_rate_pct": transcript_meta["error_rate_pct"] if transcript_meta else None,
+                "transcript": transcript_meta,
+            })
+
+            ac = agent_counts.setdefault(aname, {"sessions": 0, "steps": 0})
+            ac["sessions"] += 1
+            ac["steps"] += steps
+
+            wc = workspace_counts.setdefault(ws_label, {"sessions": 0, "steps": 0})
+            wc["sessions"] += 1
+            wc["steps"] += steps
+
+        root_count = sum(1 for s in sessions if not s["parent_conversation_id"])
+        sub_count = len(sessions) - root_count
+        total_steps = sum(s["step_count"] for s in sessions)
+        max_depth = max((s["nesting_depth"] for s in sessions), default=0)
+        transcript_sessions = [s["transcript"] for s in sessions if s.get("transcript")]
+        if transcript_sessions:
+            sum_err_cnt: int | None = sum(int(t.get("error_count") or 0) for t in transcript_sessions)
+            sum_t_steps = sum(int(t.get("total_steps") or 0) for t in transcript_sessions)
+            sum_err_rate: float | None = round(100.0 * sum_err_cnt / sum_t_steps, 2) if sum_t_steps > 0 else None
+        else:
+            sum_err_cnt = None
+            sum_err_rate = None
+
+        agent_breakdown = [
+            {"agent_name": k, "sessions": v["sessions"], "steps": v["steps"]}
+            for k, v in sorted(agent_counts.items(), key=lambda x: (-x[1]["sessions"], -x[1]["steps"]))
+        ]
+        workspace_breakdown = [
+            {"project": k, "sessions": v["sessions"], "steps": v["steps"]}
+            for k, v in sorted(workspace_counts.items(), key=lambda x: (-x[1]["sessions"], -x[1]["steps"]))
+        ]
+
+        provenance = {
+            "session_hierarchy": {
+                "status": "Reported",
+                "source": "conversation_summaries.db",
+                "note": "conversation_id, parent_conversation_id, nesting_depth",
+            },
+            "agent_name_and_steps": {
+                "status": "Reported",
+                "source": "conversation_summaries.db",
+                "note": "agent_name, step_count, workspace_uris",
+            },
+            "step_tokens_and_context": {
+                "status": "Reported",
+                "source": "transcript.jsonl (recent 25 sessions)",
+                "note": "input_tokens, output_tokens, cache_read_tokens per PLANNER_RESPONSE",
+            },
+            "step_latency_and_compactions": {
+                "status": "Calculated",
+                "source": "transcript.jsonl",
+                "note": "Derived from created_at deltas and >40% input_tokens drops",
+            },
+            "reasoning_thinking_tokens": {
+                "status": "Estimated",
+                "source": "transcript.jsonl",
+                "note": "Estimated at ~4 chars/token from thinking text; not reported as integer",
+            },
+            "raw_api_ttft_and_per_session_quota": {
+                "status": "Unavailable",
+                "source": "None",
+                "note": "Raw API TTFT and per-session quota/cost in tokens.db are not logged",
+            },
+            "error_count_and_rate": {
+                "status": "Reported",
+                "source": "transcript.jsonl (recent 25 sessions)",
+                "note": "Count of steps with status == ERROR divided by total transcript steps",
+            },
+        }
+
+        return {
+            "status": "ok",
+            "available": True,
+            "period": period,
+            "start": start_s,
+            "end": end_s,
+            "summary": {
+                "total_sessions": len(sessions),
+                "root_sessions": root_count,
+                "subagent_sessions": sub_count,
+                "total_steps": total_steps,
+                "max_nesting_depth": max_depth,
+                "active_projects": len(workspace_breakdown),
+                "error_count": sum_err_cnt,
+                "error_rate_pct": sum_err_rate,
+            },
+            "agent_breakdown": agent_breakdown[:20],
+            "workspace_breakdown": workspace_breakdown[:15],
+            "sessions": sessions,
+            "provenance": provenance,
+            "updated_at": dt.datetime.now().isoformat(),
+        }
+    finally:
+        conn.close()
+
+
+def api_costs(q: dict[str, str]) -> dict[str, Any]:
+    period = q.get("period", "month")
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+
+    cfg = _load_config_ro()
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        currency, usd_brl = _get_currency_and_rate(conn, cfg)
+        start_s, end_s, prev_s, prev_e, in_progress, length_mismatch = _resolve_period_bounds(q, "month", int(cfg.get("custom_days", 14)))
+        where, params = _build_where(start_s, end_s, provider, account, model)
+
+        meta_rows = conn.execute("SELECT * FROM provider_meta").fetchall()
+        meta_map = {str(r["provider"]): dict(r) for r in meta_rows}
+
+        rows = conn.execute(
+            f"""
+            SELECT date, provider, model,
+                   SUM(input_tokens) AS input_tokens,
+                   SUM(output_tokens) AS output_tokens,
+                   SUM(cache_read_tokens) AS cache_read_tokens,
+                   SUM(cache_creation_tokens) AS cache_creation_tokens,
+                   SUM(total_tokens) AS total_tokens
+            FROM daily_totals
+            WHERE {where}
+            GROUP BY date, provider, model
+            """,
+            params,
+        ).fetchall()
+
+        total_api_usd = 0.0
+        cache_savings_usd = 0.0
+        by_prov: dict[str, dict[str, Any]] = {}
+        by_model: dict[tuple[str, str], dict[str, Any]] = {}
+        by_date: dict[str, dict[str, Any]] = {}
+        active_dates: set[str] = set()
+
+        for r in rows:
+            d = str(r["date"])
+            p = str(r["provider"])
+            m = str(r["model"])
+            inp = int(r["input_tokens"] or 0)
+            outp = int(r["output_tokens"] or 0)
+            cread = int(r["cache_read_tokens"] or 0)
+            ccreate = int(r["cache_creation_tokens"] or 0)
+            tot = int(r["total_tokens"] or 0)
+            usd = CORE._estimate_usd(p, inp, outp, cread, ccreate, tot, m)
+            (r_in, _r_out, r_cr), _ = CORE._model_pricing_and_role(p, m)
+            if cread > 0 and r_in > r_cr:
+                cache_savings_usd += (cread * (r_in - r_cr)) / 1_000_000.0
+
+            total_api_usd += usd
+            if d != "prior":
+                active_dates.add(d)
+
+            pm = meta_map.get(p, {})
+            is_prepaid = pm.get("balance_funded") is not None or pm.get("balance_remaining") is not None
+            pe = by_prov.setdefault(p, {
+                "provider": p,
+                "name": str(pm.get("name") or p),
+                "tier": str(pm.get("tier") or ""),
+                "billing_type": "prepaid_api" if is_prepaid else "subscription_quota",
+                "total_tokens": 0,
+                "est_api_usd": 0.0,
+                "balance_remaining": pm.get("balance_remaining"),
+                "balance_spent": pm.get("balance_spent"),
+            })
+            pe["total_tokens"] += tot
+            pe["est_api_usd"] += usd
+
+            if m not in ("all-models", "historical"):
+                me = by_model.setdefault((p, m), {"provider": p, "model": m, "total_tokens": 0, "est_api_usd": 0.0})
+                me["total_tokens"] += tot
+                me["est_api_usd"] += usd
+
+            if d != "prior":
+                de = by_date.setdefault(d, {"date": d, "total_tokens": 0, "est_api_usd": 0.0, "input_tokens": 0, "cache_read_tokens": 0})
+                de["total_tokens"] += tot
+                de["est_api_usd"] += usd
+                de["input_tokens"] += inp
+                de["cache_read_tokens"] += cread
+
+        prov_list = []
+        sub_equiv_usd = 0.0
+        prepaid_equiv_usd = 0.0
+        for pe in sorted(by_prov.values(), key=lambda x: -x["est_api_usd"]):
+            val = round(pe["est_api_usd"], 2)
+            pe["share_pct"] = round(100.0 * pe["est_api_usd"] / total_api_usd, 1) if total_api_usd > 0 else 0.0
+            pe["est_api_usd"] = val
+            if pe["billing_type"] == "prepaid_api":
+                prepaid_equiv_usd += val
+            else:
+                sub_equiv_usd += val
+            prov_list.append(pe)
+
+        model_list = [
+            {
+                "provider": me["provider"],
+                "model": me["model"],
+                "total_tokens": me["total_tokens"],
+                "est_api_usd": round(me["est_api_usd"], 2),
+                "share_pct": round(100.0 * me["est_api_usd"] / total_api_usd, 1) if total_api_usd > 0 else 0.0,
+            }
+            for me in sorted(by_model.values(), key=lambda x: -x["est_api_usd"])[:15]
+        ]
+
+        period_series = [
+            {"date": de["date"], "total_tokens": de["total_tokens"], "est_api_usd": round(de["est_api_usd"], 2),
+             "cache_hit_pct": round(100.0 * de["cache_read_tokens"] / (de["input_tokens"] + de["cache_read_tokens"]), 1) if de["input_tokens"] + de["cache_read_tokens"] > 0 else None}
+            for de in sorted(by_date.values(), key=lambda x: x["date"])
+        ]
+
+        num_days = max(1, len(active_dates))
+        dated_api_usd = sum(de["est_api_usd"] for de in by_date.values())
+        daily_avg_usd = dated_api_usd / num_days
+        _today = dt.date.today()
+        _last7 = {(_today - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)}
+        _l7_usd = sum(de["est_api_usd"] for de in by_date.values() if de["date"] in _last7)
+        recent_daily_avg = _l7_usd / 7.0
+        use_recent = len(active_dates) >= 7 and _l7_usd > 0
+        basis_daily = recent_daily_avg if use_recent else daily_avg_usd
+        proj_monthly = basis_daily * 30.0
+        proj_yearly = basis_daily * 365.0
+
+        # What-if scenarios
+        # 1) Shift 30% of non-flash / non-budget model usage to Flash-medium (~$0.30/$2.50/$0.075)
+        _budget_re = re.compile(
+            r"(?:^|[-_/])(flash|mini|nano|haiku|terra|deepseek|nemotron|low)(?:$|[-_/])",
+            re.IGNORECASE,
+        )
+        heavy_usd = sum(
+            me["est_api_usd"]
+            for me in by_model.values()
+            if not _budget_re.search(me["model"])
+        )
+        shift_savings_period = heavy_usd * 0.30 * 0.72
+        shift_savings_monthly = (shift_savings_period / num_days) * 30.0
+
+        what_if = [
+            {
+                "id": "shift_heavy_30",
+                "title": "Route 30% of heavy-model tasks to Flash / Low-tier",
+                "est_period_savings_usd": round(shift_savings_period, 2),
+                "est_monthly_savings_usd": round(shift_savings_monthly, 2),
+                "projected_monthly_after_usd": round(max(0.0, proj_monthly - shift_savings_monthly), 2),
+            },
+            {
+                "id": "cache_boost_5",
+                "title": "Improve prompt cache reuse by +5% across coding sessions",
+                "est_period_savings_usd": round(total_api_usd * 0.045, 2),
+                "est_monthly_savings_usd": round(proj_monthly * 0.045, 2),
+                "projected_monthly_after_usd": round(proj_monthly * 0.955, 2),
+            },
+        ]
+
+        comparison = None
+        if q.get("compare") == "1" and prev_s and prev_e:
+            comparison = _comparison(
+                _aggregate_totals(conn, start_s, end_s, provider, account, model),
+                _aggregate_totals(conn, prev_s, prev_e, provider, account, model),
+                start_s, end_s, prev_s, prev_e,
+            )
+        return {
+            "status": "ok",
+            "period": period,
+            "start": start_s,
+            "end": end_s,
+            "currency": currency,
+            "usd_brl": usd_brl,
+            "rate_table_version": CORE.RATE_TABLE_VERSION,
+            "rate_table_source": CORE.RATE_TABLE_SOURCE,
+            "in_progress": in_progress,
+            "length_mismatch": length_mismatch,
+            "comparison": comparison,
+            "totals": {
+                "est_api_usd": round(total_api_usd, 2),
+                "direct_api_usd": round(prepaid_equiv_usd, 2),
+                "plan_equivalent_usd": round(sub_equiv_usd, 2),
+                "known_plan_monthly_usd": None,
+                "subscription_quota_equiv_usd": round(sub_equiv_usd, 2),
+                "prepaid_api_equiv_usd": round(prepaid_equiv_usd, 2),
+                "cache_savings_usd": round(cache_savings_usd, 2),
+                "cache_counterfactual": {
+                    "with_cache_usd": round(total_api_usd, 2),
+                    "without_cache_usd": round(total_api_usd + cache_savings_usd, 2),
+                    "savings_usd": round(cache_savings_usd, 2),
+                },
+                "fx_meta": {
+                    "rate": usd_brl,
+                    "source": "config/db",
+                    "date": dt.date.today().strftime("%Y-%m-%d"),
+                    "single_rate_applied": True,
+                },
+                "projection_meta": {
+                    "complete_days": len(active_dates),
+                    "recent_weeks_usd": round(proj_monthly, 2),
+                    "median_usd": round(proj_monthly, 2),
+                    "excludes_zero_days": True,
+                },
+                "rate_table_version": CORE.RATE_TABLE_VERSION,
+                "rate_table_source": CORE.RATE_TABLE_SOURCE,
+                "in_progress": in_progress,
+                "length_mismatch": length_mismatch,
+                "provenance": "estimado",
+            },
+            "by_provider": prov_list,
+            "by_model": model_list,
+            "by_period": period_series,
+            "projections": {
+                "active_days": num_days,
+                "daily_avg_usd": round(daily_avg_usd, 2),
+                "recent_daily_avg_usd": round(recent_daily_avg, 2),
+                "projection_basis": "last_7d" if use_recent else "period_avg",
+                "projected_monthly_usd": round(proj_monthly, 2),
+                "projected_yearly_usd": round(proj_yearly, 2),
+            },
+            "what_if": what_if,
+            "updated_at": dt.datetime.now().isoformat(),
+        }
+    finally:
+        conn.close()
+
+
+def api_timeline(q: dict[str, str]) -> dict[str, Any]:
+    period = q.get("period", "week")
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+
+    cfg = _load_config_ro()
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        currency, usd_brl = _get_currency_and_rate(conn, cfg)
+        start_s, end_s, prev_s, prev_e, in_progress, length_mismatch = _resolve_period_bounds(q, "week", int(cfg.get("custom_days", 14)))
+        today_s = dt.date.today().strftime("%Y-%m-%d")
+        known_timed_tokens: int | None = None
+        daily_total_tokens: int | None = None
+        reconciliation_delta: int | None = None
+        prior_block: dict[str, Any] | None = None
+
+        series: list[dict[str, Any]] = []
+        today_s = dt.date.today().strftime("%Y-%m-%d")
+        is_single_day = (start_s == end_s and start_s != "0000-00-00")
+        if is_single_day:
+            granularity = "hourly"
+            where, params = _build_where(start_s, end_s, provider, account, model)
+            rows = conn.execute(
+                f"""
+                SELECT hour, provider, model,
+                       SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                       SUM(cache_read_tokens) AS cread, SUM(cache_creation_tokens) AS ccreate,
+                       SUM(total_tokens) AS tot
+                FROM samples
+                WHERE {where}
+                GROUP BY hour, provider, model
+                ORDER BY hour
+                """,
+                params,
+            ).fetchall()
+            by_h: dict[int, dict[str, Any]] = {}
+            for r in rows:
+                h = int(r["hour"])
+                b = by_h.setdefault(h, {"inp": 0, "outp": 0, "cread": 0, "ccreate": 0, "tot": 0, "usd": 0.0})
+                ri, ro, rc, rk, rt = int(r["inp"] or 0), int(r["outp"] or 0), int(r["cread"] or 0), int(r["ccreate"] or 0), int(r["tot"] or 0)
+                b["inp"] += ri
+                b["outp"] += ro
+                b["cread"] += rc
+                b["ccreate"] += rk
+                b["tot"] += rt
+                b["usd"] += CORE._estimate_usd(str(r["provider"]), ri, ro, rc, rk, rt, str(r["model"]))
+            now_h = dt.datetime.now().hour
+            max_h = now_h if end_s == today_s else 23
+            for h in range(0, max_h + 1):
+                b = by_h.get(h, {"inp": 0, "outp": 0, "cread": 0, "ccreate": 0, "tot": 0, "usd": 0.0})
+                series.append({
+                    "label": f"{h:02d}:00",
+                    "hour": h,
+                    "input_tokens": b["inp"],
+                    "output_tokens": b["outp"],
+                    "cache_read_tokens": b["cread"],
+                    "cache_creation_tokens": b["ccreate"],
+                    "total_tokens": b["tot"],
+                    "est_api_usd": round(b["usd"], 2),
+                    "partial": (end_s == today_s and h == now_h),
+                })
+            known_timed_tokens = sum(int(s["total_tokens"]) for s in series)
+            dt_where, dt_params = _build_where(start_s, end_s, provider, account, model)
+            dt_row = conn.execute(
+                f"SELECT COALESCE(SUM(total_tokens), 0) AS tot FROM daily_totals WHERE {dt_where}",
+                dt_params,
+            ).fetchone()
+            daily_total_tokens = int(dt_row["tot"] or 0) if dt_row else 0
+            reconciliation_delta = daily_total_tokens - known_timed_tokens
+        elif period == "year" and not (q.get("start_date") and q.get("end_date")):
+            granularity = "monthly"
+            where, params = _build_where(start_s, end_s, provider, account, model)
+            rows = conn.execute(
+                f"""
+                SELECT substr(date, 1, 7) AS ym, provider, model,
+                       SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                       SUM(cache_read_tokens) AS cread, SUM(cache_creation_tokens) AS ccreate,
+                       SUM(total_tokens) AS tot
+                FROM daily_totals
+                WHERE {where}
+                GROUP BY ym, provider, model
+                ORDER BY ym
+                """,
+                params,
+            ).fetchall()
+            by_ym: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                ym = str(r["ym"])
+                b = by_ym.setdefault(ym, {"inp": 0, "outp": 0, "cread": 0, "ccreate": 0, "tot": 0, "usd": 0.0})
+                ri, ro, rc, rk, rt = int(r["inp"] or 0), int(r["outp"] or 0), int(r["cread"] or 0), int(r["ccreate"] or 0), int(r["tot"] or 0)
+                b["inp"] += ri
+                b["outp"] += ro
+                b["cread"] += rc
+                b["ccreate"] += rk
+                b["tot"] += rt
+                b["usd"] += CORE._estimate_usd(str(r["provider"]), ri, ro, rc, rk, rt, str(r["model"]))
+            cur_ym = dt.date.today().strftime("%Y-%m")
+            for m in range(1, dt.date.today().month + 1):
+                ym = f"{dt.date.today().year:04d}-{m:02d}"
+                b = by_ym.get(ym, {"inp": 0, "outp": 0, "cread": 0, "ccreate": 0, "tot": 0, "usd": 0.0})
+                series.append({
+                    "label": ym,
+                    "date": ym,
+                    "input_tokens": b["inp"],
+                    "output_tokens": b["outp"],
+                    "cache_read_tokens": b["cread"],
+                    "cache_creation_tokens": b["ccreate"],
+                    "total_tokens": b["tot"],
+                    "est_api_usd": round(b["usd"], 2),
+                    "partial": (ym == cur_ym),
+                })
+        else:
+            granularity = "daily"
+            where, params = _build_where(start_s, end_s, provider, account, model, exclude_prior=True)
+            rows = conn.execute(
+                f"""
+                SELECT date, provider, model,
+                       SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                       SUM(cache_read_tokens) AS cread, SUM(cache_creation_tokens) AS ccreate,
+                       SUM(total_tokens) AS tot
+                FROM daily_totals
+                WHERE {where}
+                GROUP BY date, provider, model
+                ORDER BY date
+                """,
+                params,
+            ).fetchall()
+            by_d: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                d = str(r["date"])
+                b = by_d.setdefault(d, {"inp": 0, "outp": 0, "cread": 0, "ccreate": 0, "tot": 0, "usd": 0.0})
+                ri, ro, rc, rk, rt = int(r["inp"] or 0), int(r["outp"] or 0), int(r["cread"] or 0), int(r["ccreate"] or 0), int(r["tot"] or 0)
+                b["inp"] += ri
+                b["outp"] += ro
+                b["cread"] += rc
+                b["ccreate"] += rk
+                b["tot"] += rt
+                b["usd"] += CORE._estimate_usd(str(r["provider"]), ri, ro, rc, rk, rt, str(r["model"]))
+
+            if start_s == "0000-00-00" and by_d:
+                sd = dt.datetime.strptime(min(by_d.keys()), "%Y-%m-%d").date()
+                ed = dt.datetime.strptime(max(by_d.keys()), "%Y-%m-%d").date()
+            elif start_s == "0000-00-00":
+                sd = ed = dt.date.today()
+            else:
+                sd = dt.datetime.strptime(start_s, "%Y-%m-%d").date()
+                ed = dt.datetime.strptime(end_s, "%Y-%m-%d").date()
+
+            cur_d = sd
+            while cur_d <= ed:
+                ds = cur_d.isoformat()
+                b = by_d.get(ds, {"inp": 0, "outp": 0, "cread": 0, "ccreate": 0, "tot": 0, "usd": 0.0})
+                series.append({
+                    "label": ds[5:],
+                    "date": ds,
+                    "input_tokens": b["inp"],
+                    "output_tokens": b["outp"],
+                    "cache_read_tokens": b["cread"],
+                    "cache_creation_tokens": b["ccreate"],
+                    "total_tokens": b["tot"],
+                    "est_api_usd": round(b["usd"], 2),
+                    "partial": (ds == today_s),
+                })
+                if cur_d == ed:
+                    break
+                cur_d += dt.timedelta(days=1)
+
+            if period == "all" and start_s == "0000-00-00":
+                p_where, p_params = _build_where("prior", "prior", provider, account, model, exclude_prior=False)
+                p_rows = conn.execute(
+                    f"""
+                    SELECT provider, model,
+                           SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                           SUM(cache_read_tokens) AS cread, SUM(cache_creation_tokens) AS ccreate,
+                           SUM(total_tokens) AS tot
+                    FROM daily_totals
+                    WHERE {p_where}
+                    GROUP BY provider, model
+                    """,
+                    p_params,
+                ).fetchall()
+                p_inp = p_outp = p_cread = p_ccreate = p_tot = 0
+                p_usd = 0.0
+                for pr in p_rows:
+                    ri, ro, rc, rk, rt = int(pr["inp"] or 0), int(pr["outp"] or 0), int(pr["cread"] or 0), int(pr["ccreate"] or 0), int(pr["tot"] or 0)
+                    p_inp += ri
+                    p_outp += ro
+                    p_cread += rc
+                    p_ccreate += rk
+                    p_tot += rt
+                    p_usd += CORE._estimate_usd(str(pr["provider"]), ri, ro, rc, rk, rt, str(pr["model"]))
+                if p_tot > 0:
+                    prior_block = {
+                        "label": "Histórico sem data",
+                        "date": "prior",
+                        "input_tokens": p_inp,
+                        "output_tokens": p_outp,
+                        "cache_read_tokens": p_cread,
+                        "cache_creation_tokens": p_ccreate,
+                        "total_tokens": p_tot,
+                        "est_api_usd": round(p_usd, 2),
+                    }
+
+        # Hour x Weekday heatmap from samples
+        hm_where, hm_params = _build_where(start_s, end_s, provider, account, model)
+        hm_rows = conn.execute(
+            f"SELECT date, hour, SUM(total_tokens) AS tot FROM samples WHERE {hm_where} GROUP BY date, hour",
+            hm_params,
+        ).fetchall()
+        matrix = [[0 for _ in range(24)] for _ in range(7)]
+        for r in hm_rows:
+            try:
+                wd = dt.datetime.strptime(str(r["date"]), "%Y-%m-%d").weekday()
+                hr = int(r["hour"])
+                if 0 <= wd < 7 and 0 <= hr < 24:
+                    matrix[wd][hr] += int(r["tot"] or 0)
+            except Exception:
+                continue
+        hm_max = max((v for row in matrix for v in row), default=0)
+
+        comparison = None
+        if q.get("compare") == "1" and prev_s and prev_e:
+            comparison = _comparison(
+                _aggregate_totals(conn, start_s, end_s, provider, account, model),
+                _aggregate_totals(conn, prev_s, prev_e, provider, account, model),
+                start_s, end_s, prev_s, prev_e,
+            )
+        return {
+            "status": "ok",
+            "period": period,
+            "granularity": granularity,
+            "start": start_s,
+            "end": end_s,
+            "in_progress": in_progress,
+            "length_mismatch": length_mismatch,
+            "currency": currency,
+            "usd_brl": usd_brl,
+            "known_timed_tokens": known_timed_tokens,
+            "comparison": comparison,
+            "daily_total_tokens": daily_total_tokens,
+            "reconciliation_delta": reconciliation_delta,
+            "prior_block": prior_block,
+            "provenance": "medido" if period == "day" else "importado",
+            "series": series,
+            "heatmap_coverage": {
+                "sample_cells": sum(1 for row in matrix for v in row if v > 0),
+                "total_cells": 7 * 24,
+            },
+            "peak_meta": {
+                "timezone": "America/Sao_Paulo",
+                "n_samples": len(hm_rows),
+            },
+            "heatmap": {
+                "weekdays": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+                "hours": list(range(24)),
+                "matrix": matrix,
+                "max_value": hm_max,
+                "provenance": "Reported (samples table)",
+            },
+            "updated_at": dt.datetime.now().isoformat(),
+        }
+    finally:
+        conn.close()
+
+
+def api_timeline_bucket(q: dict[str, str]) -> dict[str, Any]:
+    bucket_q = (q.get("bucket") or "").strip()
+    date_s = (q.get("date") or "").strip()
+    hour_q = (q.get("hour") or "").strip()
+    if bucket_q:
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", bucket_q) and not date_s:
+            date_s = bucket_q
+        elif re.match(r"^\d{4}-\d{2}$", bucket_q) and not date_s:
+            date_s = bucket_q
+        elif re.match(r"^\d{1,2}(:00)?$", bucket_q) and not hour_q:
+            hour_q = bucket_q.split(":")[0]
+    if not date_s:
+        date_s = dt.date.today().strftime("%Y-%m-%d")
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        if re.match(r"^\d{4}-\d{2}$", date_s):
+            where, params = _build_where(f"{date_s}-01", f"{date_s}-31", provider, account, model)
+        else:
+            where, params = _build_where(date_s, date_s, provider, account, model)
+        if hour_q != "":
+            try:
+                hr = int(hour_q)
+                rows = conn.execute(
+                    f"""
+                    SELECT account, model, provider,
+                           SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                           SUM(cache_read_tokens) AS cread, SUM(cache_creation_tokens) AS ccreate,
+                           SUM(total_tokens) AS tot
+                    FROM samples
+                    WHERE {where} AND hour = ?
+                    GROUP BY account, model, provider
+                    ORDER BY tot DESC
+                    """,
+                    [*params, hr],
+                ).fetchall()
+            except ValueError:
+                rows = []
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT account, model, provider,
+                       SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                       SUM(cache_read_tokens) AS cread, SUM(cache_creation_tokens) AS ccreate,
+                       SUM(total_tokens) AS tot
+                FROM daily_totals
+                WHERE {where}
+                GROUP BY account, model, provider
+                ORDER BY tot DESC
+                """,
+                params,
+            ).fetchall()
+
+        by_account: dict[str, dict[str, Any]] = {}
+        by_model: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            acc = str(r["account"] or "default")
+            mdl = str(r["model"] or "unknown")
+            prov = str(r["provider"] or "")
+            ri, ro, rc, rk, rt = int(r["inp"] or 0), int(r["outp"] or 0), int(r["cread"] or 0), int(r["ccreate"] or 0), int(r["tot"] or 0)
+            usd = CORE._estimate_usd(prov, ri, ro, rc, rk, rt, mdl)
+
+            ae = by_account.setdefault(acc, {"account": acc, "total_tokens": 0, "est_api_usd": 0.0})
+            ae["total_tokens"] += rt
+            ae["est_api_usd"] += usd
+
+            me = by_model.setdefault(mdl, {"provider": prov, "model": mdl, "total_tokens": 0, "est_api_usd": 0.0})
+            me["total_tokens"] += rt
+            me["est_api_usd"] += usd
+
+        acct_list = sorted(
+            [{**v, "est_api_usd": round(v["est_api_usd"], 2)} for v in by_account.values()],
+            key=lambda x: -x["total_tokens"],
+        )
+        mdl_list = sorted(
+            [{**v, "est_api_usd": round(v["est_api_usd"], 2)} for v in by_model.values()],
+            key=lambda x: -x["total_tokens"],
+        )
+        return {
+            "status": "ok",
+            "date": date_s,
+            "hour": int(hour_q) if hour_q.isdigit() else None,
+            "by_account": acct_list,
+            "accounts": acct_list,
+            "by_model": mdl_list,
+            "models": mdl_list,
+            "sessions": [],
+        }
+    finally:
+        conn.close()
+
+
+def api_heatmap(q: dict[str, str]) -> dict[str, Any]:
+    metric = (q.get("metric") or "tokens").lower()
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        cfg = _load_config_ro()
+        start_s, end_s, _, _, _, _ = _resolve_period_bounds(q, "all", int(cfg.get("custom_days", 14)))
+        hm_where, hm_params = _build_where(start_s, end_s, provider, account, model)
+        rows = conn.execute(
+            f"""
+            SELECT date, hour, provider, model,
+                   SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                   SUM(cache_read_tokens) AS cread, SUM(cache_creation_tokens) AS ccreate,
+                   SUM(total_tokens) AS tot
+            FROM samples
+            WHERE {hm_where}
+            GROUP BY date, hour, provider, model
+            """,
+            hm_params,
+        ).fetchall()
+
+        matrix: list[list[Any]] = [[0.0 if metric == "cost" else (None if metric == "model" else 0) for _ in range(24)] for _ in range(7)]
+        model_buckets: dict[tuple[int, int], dict[str, int]] = {}
+        for r in rows:
+            try:
+                wd = dt.datetime.strptime(str(r["date"]), "%Y-%m-%d").weekday()
+                hr = int(r["hour"])
+                if not (0 <= wd < 7 and 0 <= hr < 24):
+                    continue
+                ri, ro, rc, rk, rt = int(r["inp"] or 0), int(r["outp"] or 0), int(r["cread"] or 0), int(r["ccreate"] or 0), int(r["tot"] or 0)
+                if metric == "cost":
+                    matrix[wd][hr] += CORE._estimate_usd(str(r["provider"]), ri, ro, rc, rk, rt, str(r["model"]))
+                elif metric == "model":
+                    mb = model_buckets.setdefault((wd, hr), {})
+                    mdl = str(r["model"] or "unknown")
+                    mb[mdl] = mb.get(mdl, 0) + rt
+                else:
+                    matrix[wd][hr] += rt
+            except Exception:
+                continue
+
+        if metric == "cost":
+            matrix = [[round(float(v), 4) for v in row] for row in matrix]
+            max_val: Any = max((v for row in matrix for v in row), default=0.0)
+        elif metric == "model":
+            for (wd, hr), mb in model_buckets.items():
+                if mb:
+                    matrix[wd][hr] = max(mb.items(), key=lambda x: x[1])[0]
+            max_val = None
+        else:
+            max_val = max((v for row in matrix for v in row), default=0)
+
+        return {
+            "status": "ok",
+            "metric": metric,
+            "weekdays": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            "hours": list(range(24)),
+            "matrix": matrix,
+            "max_value": max_val,
+            "provenance": "medido",
+        }
+    finally:
+        conn.close()
+
+
+def _quota_forecast_status(last_seen: int, last_change: int, reset_ts: int | None, now_ts: int) -> str:
+    if not last_seen or now_ts - last_seen > 900:
+        return "stale"
+    if reset_ts and reset_ts < now_ts and last_seen <= reset_ts:
+        return "expired"
+    if not last_change or now_ts - last_change > 3 * 3600:
+        return "insufficient_recent_change"
+    return "available"
+
+
+def _quota_reset_segments(points: list[list[float]], resets: list[str]) -> tuple[list[list[float]], list[int]]:
+    events: list[int] = []
+    start = 0
+    for i in range(1, len(points)):
+        changed_reset = bool(resets[i - 1] and resets[i] and resets[i - 1] != resets[i])
+        if changed_reset or points[i][1] < points[i - 1][1] - 0.0005:
+            start = i
+            events.append(int(points[i][0]))
+    return points[start:], events
+
+
+def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
+    """Quota % over time per bucket + linear-fit pace, ETA, reset events, and per-account model catalog."""
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    try:
+        hours = max(1, min(24 * 14, int(q.get("hours", "48"))))
+    except ValueError:
+        hours = 48
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        now_ts = int(time.time())
+        since = now_ts - hours * 3600
+        today_s = dt.date.today().strftime("%Y-%m-%d")
+        week_s = (dt.date.today() - dt.timedelta(days=6)).strftime("%Y-%m-%d")
+
+        # 1. Enrich with compute_quotas() for token capacity, tier, active status, resets_in
+        cq_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+        try:
+            for cq in CORE.compute_quotas(conn, today_s, week_s):
+                cq_map[(str(cq.get("provider") or ""), str(cq.get("account") or ""), str(cq.get("label") or ""))] = cq
+        except Exception:
+            pass
+
+        # 2. Parse provider_meta & account_limits for plan/bucket models and balances
+        pm_map: dict[str, dict[str, Any]] = {}
+        for mr in conn.execute(
+            "SELECT provider, name, tier, active_account, balance_remaining, balance_funded, balance_spent, currency, limits_json, updated_at FROM provider_meta"
+        ).fetchall():
+            pm_map[str(mr["provider"])] = dict(mr)
+
+        bucket_models: dict[tuple[str, str, str], list[str]] = {}
+        current_labels: dict[tuple[str, str], set[str]] = {}
+        accounts_map: dict[tuple[str, str], dict[str, Any]] = {}
+        acct_tiers = (_load_config_ro().get("account_tiers") or {})
+
+        def _resolve_tier(prov_s: str, acct_s: str, al_tier: str, is_active: bool) -> str:
+            pm = pm_map.get(prov_s, {})
+            return str(
+                acct_tiers.get(f"{prov_s}:{acct_s}")
+                or acct_tiers.get(acct_s)
+                or al_tier
+                or (pm.get("tier") if is_active else "")
+                or ""
+            )
+
+        def _parse_limits_into(prov_s: str, acct_s: str, limits_raw: str, updated_ts: int, is_active: bool, al_tier: str = "") -> None:
+            pm = pm_map.get(prov_s, {})
+            key = (prov_s, acct_s)
+            resolved_t = _resolve_tier(prov_s, acct_s, al_tier, is_active)
+            acc = accounts_map.setdefault(key, {
+                "provider": prov_s,
+                "provider_name": str(pm.get("name") or prov_s),
+                "account": acct_s,
+                "tier": resolved_t,
+                "is_active": is_active,
+                "updated_ts": updated_ts,
+                "balance_remaining": pm.get("balance_remaining") if is_active else None,
+                "balance_funded": pm.get("balance_funded") if is_active else None,
+                "balance_spent": pm.get("balance_spent") if is_active else None,
+                "currency": str(pm.get("currency") or "USD"),
+                "plan_models": [],
+                "used_models": [],
+                "buckets_summary": [],
+            })
+            if resolved_t and not acc.get("tier"):
+                acc["tier"] = resolved_t
+            if is_active:
+                acc["is_active"] = True
+            if updated_ts > int(acc.get("updated_ts") or 0):
+                acc["updated_ts"] = updated_ts
+            try:
+                lims = json.loads(limits_raw or "[]")
+            except Exception:
+                lims = []
+            seen_models = {m["name"] for m in acc["plan_models"]}
+            for lim in lims:
+                if not isinstance(lim, dict):
+                    continue
+                raw_lbl = str(lim.get("label") or lim.get("title") or "").strip()
+                if not raw_lbl:
+                    continue
+                norm_lbl = CORE._normalize_quota_label(raw_lbl)
+                current_labels.setdefault(key, set()).add(norm_lbl)
+                if " · " in raw_lbl:
+                    _, mod_part = raw_lbl.split(" · ", 1)
+                    mods = [m.strip() for m in mod_part.split(" + ") if m.strip()]
+                else:
+                    mods = []
+                if mods:
+                    bucket_models[(prov_s, acct_s, norm_lbl)] = mods
+                    for mname in mods:
+                        if mname not in seen_models:
+                            seen_models.add(mname)
+                            acc["plan_models"].append({"name": mname, "bucket": norm_lbl})
+
+        try:
+            try:
+                al_rows = conn.execute("SELECT provider, account, limits_json, updated_ts, COALESCE(tier, '') AS tier FROM account_limits").fetchall()
+            except sqlite3.OperationalError:
+                al_rows = conn.execute("SELECT provider, account, limits_json, updated_ts, '' AS tier FROM account_limits").fetchall()
+            for ar in al_rows:
+                p_s, a_s = str(ar["provider"]), str(ar["account"])
+                if provider and provider.lower() != "all" and p_s != provider:
+                    continue
+                if account and account.lower() != "all" and a_s != account:
+                    continue
+                pm_act = str(pm_map.get(p_s, {}).get("active_account") or "")
+                _parse_limits_into(p_s, a_s, str(ar["limits_json"] or "[]"), int(ar["updated_ts"] or 0), a_s == pm_act, str(ar["tier"] or ""))
+        except sqlite3.OperationalError:
+            pass
+
+        for p_s, pm in pm_map.items():
+            a_s = str(pm.get("active_account") or "default")
+            if provider and provider.lower() != "all" and p_s != provider:
+                continue
+            if account and account.lower() != "all" and a_s != account:
+                continue
+            if (p_s, a_s) not in accounts_map and str(pm.get("limits_json") or "[]") != "[]":
+                _parse_limits_into(p_s, a_s, str(pm.get("limits_json") or "[]"), now_ts, True)
+
+        # 3. Observed used models per (provider, account) from daily_totals
+        dt_sql = (
+            "SELECT provider, account, model, SUM(total_tokens) AS tokens, MAX(date) AS last_used "
+            "FROM daily_totals WHERE model NOT IN ('all-models', 'historical', 'daily-aggregate', 'unknown')"
+        )
+        dt_params: list[Any] = []
+        if provider and provider.lower() != "all":
+            dt_sql += " AND provider = ?"
+            dt_params.append(provider)
+        if account and account.lower() != "all":
+            dt_sql += " AND account = ?"
+            dt_params.append(account)
+        dt_sql += " GROUP BY provider, account, model ORDER BY tokens DESC"
+        for dr in conn.execute(dt_sql, dt_params).fetchall():
+            key = (str(dr["provider"]), str(dr["account"]))
+            if key in accounts_map:
+                accounts_map[key]["used_models"].append({
+                    "model": str(dr["model"]),
+                    "tokens": int(dr["tokens"] or 0),
+                    "last_used": str(dr["last_used"] or ""),
+                })
+
+        # 4. Query quota_snapshots
+        if q.get("latest") == "1":
+            sql = """SELECT ts, provider, account, label, percent, resets_at, COALESCE(seen_ts, ts) AS seen
+                     FROM quota_snapshots q WHERE id = (
+                       SELECT id FROM quota_snapshots s
+                       WHERE s.provider=q.provider AND s.account=q.account AND s.label=q.label
+                       ORDER BY s.ts DESC, s.id DESC LIMIT 1)"""
+            params: list[Any] = []
+        else:
+            sql = "SELECT ts, provider, account, label, percent, resets_at, COALESCE(seen_ts, ts) AS seen FROM quota_snapshots WHERE (ts >= ? OR COALESCE(seen_ts, ts) >= ?)"
+            params = [since, since]
+        if provider and provider.lower() != "all":
+            sql += " AND provider = ?"
+            params.append(provider)
+        if account and account.lower() != "all":
+            sql += " AND account = ?"
+            params.append(account)
+        sql += " ORDER BY ts, id"
+        buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for r in conn.execute(sql, params).fetchall():
+            key = (str(r["provider"]), str(r["account"]), str(r["label"]))
+            b = buckets.setdefault(key, {"provider": key[0], "account": key[1], "label": key[2], "points": [], "reset_values": [], "resets_at": ""})
+            b["points"].append([int(r["ts"]), round(float(r["percent"] or 0.0), 4)])
+            reset_value = str(r["resets_at"] or "")
+            b["resets_at"] = reset_value if CORE._parse_quota_reset_timestamp(reset_value) is not None else ""
+            b["reset_values"].append(b["resets_at"])
+            b["last_seen"] = max(int(r["seen"] or 0), int(r["ts"]))
+
+        out = []
+        _fam_accts = {
+            (k[0], k[1]) for k in buckets
+            if k[0] == "agy" and any(w in k[2].lower() for w in ("gemini", "claude"))
+        }
+
+        def _parse_reset_ts(iso_s: str) -> int | None:
+            if not iso_s:
+                return None
+            return CORE._parse_quota_reset_timestamp(iso_s)
+
+        for bk, b in buckets.items():
+            if bk[2] in ("Session (5-hour)", "Weekly (7-day)") and (bk[0], bk[1]) in _fam_accts:
+                continue  # generic legacy label duplicates Claude+GPT bucket
+            full_pts = b["points"]
+            # Detect reset events on full points before thinning
+            seg, reset_events = _quota_reset_segments(full_pts, b["reset_values"])
+            peak_in_range = round(max(p[1] for p in full_pts), 4)
+
+            pts = full_pts
+            if len(pts) > 240:
+                step = len(pts) / 240.0
+                pts = [pts[int(i * step)] for i in range(240)] + [pts[-1]]
+            cur = pts[-1][1]
+
+            def _delta_since(sec_ago: int) -> float | None:
+                target = now_ts - sec_ago
+                cand = [p for p in seg if p[0] <= target]
+                if not cand:
+                    return None
+                return round((cur - cand[-1][1]) * 100.0, 2)
+
+            win = [pt for pt in seg if pt[0] >= now_ts - 3 * 3600]
+            slope_h = None
+            eta_h = None
+            if len(win) >= 2 and (win[-1][0] - win[0][0]) >= 1200:
+                slope_h = (win[-1][1] - win[0][1]) / ((win[-1][0] - win[0][0]) / 3600.0)
+                if slope_h > 1e-4 and cur < 1.0:
+                    eta_h = (1.0 - cur) / slope_h
+            changed = (max(p[1] for p in pts) - min(p[1] for p in pts)) > 0.001
+
+            cq = cq_map.get(bk, {})
+            lbl_low = b["label"].lower()
+            win_type = "5h" if ("5-hour" in lbl_low or "5h" in lbl_low) else ("weekly" if ("week" in lbl_low or "7-day" in lbl_low) else "other")
+            rs_ts = _parse_reset_ts(b["resets_at"])
+            forecast_status = _quota_forecast_status(b["last_seen"], full_pts[-1][0], rs_ts, now_ts)
+            if forecast_status == "available" and slope_h is None:
+                forecast_status = "insufficient_recent_samples"
+            if forecast_status != "available":
+                slope_h = None
+                eta_h = None
+            hours_to_reset = ((rs_ts - now_ts) / 3600.0) if (rs_ts and rs_ts > now_ts) else (
+                (float(cq["resets_in_seconds"]) / 3600.0) if cq.get("resets_in_seconds") else None
+            )
+            safe_pace = round(((1.0 - cur) * 100.0) / hours_to_reset, 3) if (hours_to_reset and hours_to_reset > 0.05 and cur < 1.0) else None
+            if forecast_status in ("stale", "expired"):
+                safe_pace = None
+            will_exhaust = bool(eta_h is not None and hours_to_reset is not None and hours_to_reset > 0 and eta_h < hours_to_reset)
+
+            total_win_sec = 18000.0 if win_type == "5h" else (604800.0 if win_type == "weekly" else None)
+            win_elapsed_pct = None
+            if total_win_sec and hours_to_reset is not None and 0 <= hours_to_reset * 3600 <= total_win_sec:
+                win_elapsed_pct = round(max(0.0, min(100.0, (1.0 - (hours_to_reset * 3600.0) / total_win_sec) * 100.0)), 1)
+
+            pm = pm_map.get(b["provider"], {})
+            is_act_acct = bool(cq.get("active")) or (b["account"] == str(pm.get("active_account") or ""))
+            acct_obj = accounts_map.get((b["provider"], b["account"]), {})
+            resolved_b_tier = str(cq.get("tier") or acct_obj.get("tier") or (pm.get("tier") if is_act_acct else "") or "")
+            t_per_1 = cq.get("tokens_per_1pct")
+            est_cap = int(round(float(t_per_1) * 100.0)) if t_per_1 else None
+            est_rem = cq.get("est_remaining_tokens")
+            avg_cpm = cq.get("avg_cost_per_m")
+            est_rem_usd = round((float(est_rem) / 1_000_000.0) * float(avg_cpm), 2) if (est_rem is not None and avg_cpm) else None
+            est_cap_usd = round((float(est_cap) / 1_000_000.0) * float(avg_cpm), 2) if (est_cap is not None and avg_cpm) else None
+
+            item = {
+                "provider": b["provider"],
+                "provider_name": str(pm.get("name") or b["provider"]),
+                "tier": resolved_b_tier,
+                "account": b["account"],
+                "is_active_account": is_act_acct,
+                "label": b["label"],
+                "window": win_type,
+                "current": cur,
+                "resets_at": b["resets_at"],
+                "resets_in": cq.get("resets_in"),
+                "resets_in_seconds": (rs_ts - now_ts) if (rs_ts and rs_ts > now_ts) else cq.get("resets_in_seconds"),
+                "points": pts,
+                "last_seen": b["last_seen"],
+                "forecast_status": forecast_status,
+                "current_label": bk[2] in current_labels.get((bk[0], bk[1]), {bk[2]}),
+                "pace_pct_per_hour": round(slope_h * 100.0, 3) if slope_h is not None else None,
+                "safe_pace_pct_per_hour": safe_pace,
+                "eta_hours_to_100": round(eta_h, 2) if eta_h is not None else None,
+                "will_exhaust_before_reset": will_exhaust,
+                "window_elapsed_pct": win_elapsed_pct,
+                "tokens_per_1pct": t_per_1,
+                "est_remaining_tokens": est_rem,
+                "est_capacity_tokens": est_cap,
+                "est_remaining_usd": est_rem_usd,
+                "est_capacity_usd": est_cap_usd,
+                "avg_cost_per_m": avg_cpm,
+                "reset_events": reset_events,
+                "resets_in_range": len(reset_events),
+                "peak_in_range": peak_in_range,
+                "delta_1h": _delta_since(3600),
+                "delta_6h": _delta_since(6 * 3600),
+                "delta_24h": _delta_since(24 * 3600),
+                "available_models": bucket_models.get(bk, []),
+                "active": changed or cur > 0.0001,
+            }
+            out.append(item)
+
+            if (b["provider"], b["account"]) in accounts_map:
+                expired = bool(rs_ts and rs_ts < now_ts and b["last_seen"] <= rs_ts)
+                accounts_map[(b["provider"], b["account"])]["buckets_summary"].append({
+                    "label": b["label"],
+                    "window": win_type,
+                    "current": cur,
+                    "resets_at": b["resets_at"],
+                    "expired": expired,
+                    "est_remaining_tokens": est_rem,
+                    "est_capacity_tokens": est_cap,
+                    "est_remaining_usd": est_rem_usd,
+                    "est_capacity_usd": est_cap_usd,
+                    "tokens_per_1pct": t_per_1,
+                })
+
+        out.sort(key=lambda x: -x["current"])
+        accounts_out = sorted(
+            accounts_map.values(),
+            key=lambda a: (not a["is_active"], a["provider"], a["account"]),
+        )
+
+        # 5. Best-account headroom recommendations
+        freshest_seen: dict[tuple[str, str], int] = {}
+        for b in out:
+            k = (b["provider"], b["account"])
+            freshest_seen[k] = max(freshest_seen.get(k, 0), int(b.get("last_seen") or 0))
+
+        recommendations: list[dict[str, Any]] = []
+        for fam_id, fam_title, match_fn in (
+            ("gemini", "Gemini", lambda b: b["provider"] == "agy" and "gemini" in b["label"].lower()),
+            ("claude_gpt", "Claude + GPT", lambda b: b["provider"] == "agy" and ("claude" in b["label"].lower() or "gpt" in b["label"].lower())),
+            ("codex", "Codex", lambda b: b["provider"] == "codex"),
+        ):
+            by_acct: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for b in out:
+                if not match_fn(b):
+                    continue
+                ls = int(b.get("last_seen") or 0)
+                if now_ts - ls > 1800 and freshest_seen.get((b["provider"], b["account"]), 0) > ls + 1800:
+                    continue  # skip legacy/retired bucket
+                by_acct.setdefault((b["provider"], b["account"]), []).append(b)
+            best = None
+            for (p_s, a_s), blist in by_acct.items():
+                eff_loads = []
+                avail_now_list = []
+                avail_usd_list = []
+                weekly_avail = None
+                weekly_avail_usd = None
+                cap_list = []
+                cap_usd_list = []
+                tier_s = ""
+                for b in blist:
+                    if b.get("tier"):
+                        tier_s = b["tier"]
+                    rs_ts = _parse_reset_ts(b["resets_at"])
+                    exp = bool(rs_ts and rs_ts < now_ts and b["last_seen"] <= rs_ts)
+                    eff_loads.append(0.0 if exp else float(b["current"]))
+                    cap = b.get("est_capacity_tokens")
+                    rem = cap if exp else b.get("est_remaining_tokens")
+                    cap_u = b.get("est_capacity_usd")
+                    rem_u = cap_u if exp else b.get("est_remaining_usd")
+                    if cap:
+                        cap_list.append(int(cap))
+                    if cap_u:
+                        cap_usd_list.append(float(cap_u))
+                    if rem is not None:
+                        avail_now_list.append(int(rem))
+                        if b.get("window") == "weekly":
+                            weekly_avail = int(rem)
+                    if rem_u is not None:
+                        avail_usd_list.append(float(rem_u))
+                        if b.get("window") == "weekly":
+                            weekly_avail_usd = float(rem_u)
+                max_load = max(eff_loads) if eff_loads else 1.0
+                headroom = round((1.0 - max_load) * 100.0, 1)
+                avail_tokens = min(avail_now_list) if avail_now_list else None
+                avail_usd = round(min(avail_usd_list), 2) if avail_usd_list else None
+                est_cap = max(cap_list) if cap_list else None
+                est_cap_usd = round(max(cap_usd_list), 2) if cap_usd_list else None
+                # Prefer accounts with 95%+ headroom if calibrated alternative is <50% headroom, else rank by avail_usd / avail_tokens
+                cand_key = (
+                    1 if (avail_usd is not None or headroom >= 95.0) else 0,
+                    avail_usd if avail_usd is not None else (9999.0 if headroom >= 95.0 else 0.0),
+                    avail_tokens or 0,
+                    headroom,
+                )
+                if best is None or cand_key > best["_key"]:
+                    best = {
+                        "_key": cand_key,
+                        "family": fam_id,
+                        "family_label": fam_title,
+                        "provider": p_s,
+                        "account": a_s,
+                        "tier": tier_s,
+                        "headroom_pct": headroom,
+                        "max_used_pct": round(max_load * 100.0, 1),
+                        "avail_tokens": avail_tokens,
+                        "weekly_avail_tokens": weekly_avail,
+                        "est_capacity_tokens": est_cap,
+                        "avail_usd": avail_usd,
+                        "weekly_avail_usd": weekly_avail_usd,
+                        "est_capacity_usd": est_cap_usd,
+                    }
+            if best:
+                best.pop("_key", None)
+                recommendations.append(best)
+
+        return {
+            "status": "ok",
+            "hours": hours,
+            "now_ts": now_ts,
+            "buckets": out,
+            "accounts": accounts_out,
+            "recommendations": recommendations,
+        }
+    finally:
+        conn.close()
+
+
+def api_weekly_compare(q: dict[str, str]) -> dict[str, Any]:
+    """Last 7 days vs the 7 days before, aligned by weekday."""
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        today = dt.date.today()
+        days = []
+        for i in range(13, -1, -1):
+            d = today - dt.timedelta(days=i)
+            ds = d.strftime("%Y-%m-%d")
+            agg = _aggregate_totals(conn, ds, ds, provider, account, model)
+            days.append({
+                "date": ds, "weekday": d.strftime("%a"), "weekday_idx": d.weekday(),
+                "tokens": int(agg["total_tokens"]), "usd": round(float(agg["est_api_usd"]), 2),
+                "week": "current" if i < 7 else "previous",
+            })
+        cur = [d for d in days if d["week"] == "current"]
+        prev = [d for d in days if d["week"] == "previous"]
+        return {
+            "status": "ok", "current": cur, "previous": prev,
+            "current_total": {"tokens": sum(d["tokens"] for d in cur), "usd": round(sum(d["usd"] for d in cur), 2)},
+            "previous_total": {"tokens": sum(d["tokens"] for d in prev), "usd": round(sum(d["usd"] for d in prev), 2)},
+            "prev_active_days": sum(1 for d in prev if d["tokens"] > 0),
+        }
+    finally:
+        conn.close()
+
+
+def api_insights(q: dict[str, str]) -> dict[str, Any]:
+    period = q.get("period", "week")
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+
+    cfg = _load_config_ro()
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        return {"status": "error", "error": "tokens.db not found"}
+    try:
+        start_s, end_s, _, _, _, _ = _resolve_period_bounds(q, "week", int(cfg.get("custom_days", 14)))
+        where, params = _build_where(start_s, end_s, provider, account, model, exclude_agg_models=True)
+        rows = conn.execute(
+            f"""
+            SELECT date, provider, model,
+                   SUM(input_tokens) AS inp, SUM(output_tokens) AS outp,
+                   SUM(cache_read_tokens) AS cread, SUM(cache_creation_tokens) AS ccreate,
+                   SUM(total_tokens) AS tot
+            FROM daily_totals
+            WHERE {where}
+            GROUP BY date, provider, model
+            """,
+            params,
+        ).fetchall()
+
+        insights: list[dict[str, Any]] = []
+        model_tot: dict[str, int] = {}
+        day_tot: dict[str, int] = {}
+        total_tok = 0
+        total_cread = 0
+        total_inp = 0
+        cache_saved_usd = 0.0
+
+        for r in rows:
+            d = str(r["date"])
+            p = str(r["provider"])
+            m = str(r["model"])
+            ri, rc, rt = int(r["inp"] or 0), int(r["cread"] or 0), int(r["tot"] or 0)
+            total_tok += rt
+            total_inp += ri
+            total_cread += rc
+            model_tot[m] = model_tot.get(m, 0) + rt
+            day_tot[d] = day_tot.get(d, 0) + rt
+            (r_in, _, r_cr), _ = CORE._model_pricing_and_role(p, m)
+            if rc > 0 and r_in > r_cr:
+                cache_saved_usd += (rc * (r_in - r_cr)) / 1_000_000.0
+
+        if model_tot and total_tok > 0:
+            top_m, top_m_tok = max(model_tot.items(), key=lambda x: x[1])
+            share = 100.0 * top_m_tok / total_tok
+            insights.append({
+                "id": "top_consumer",
+                "category": "consumption",
+                "severity": "info",
+                "title": f"Top consumer: {top_m}",
+                "summary": f"Accounts for {share:.1f}% of period tokens ({top_m_tok:,}).",
+                "metric_value": round(share, 1),
+                "metric_label": "% of tokens",
+                "recommendation": "Check Model Analytics to compare its cost/M and quota burn against lighter models.",
+            })
+
+        if (total_inp + total_cread) > 0:
+            hit = 100.0 * total_cread / (total_inp + total_cread)
+            insights.append({
+                "id": "cache_savings",
+                "category": "efficiency",
+                "severity": "positive" if hit >= 80.0 else "info",
+                "title": f"Prompt cache hit rate: {hit:.1f}%",
+                "summary": f"Saved an estimated ${cache_saved_usd:,.2f} USD in API-equivalent input costs this period.",
+                "metric_value": round(cache_saved_usd, 2),
+                "metric_label": "USD saved",
+                "recommendation": "Keep system prompts and repo context prefixes stable to maintain >85% cache hits.",
+            })
+
+        # Peak hour from samples
+        s_where, s_params = _build_where(start_s, end_s, provider, account, model)
+        pk = conn.execute(
+            f"SELECT hour, SUM(total_tokens) AS tot FROM samples WHERE {s_where} GROUP BY hour ORDER BY tot DESC LIMIT 1",
+            s_params,
+        ).fetchone()
+        if pk and int(pk["tot"] or 0) > 0:
+            h = int(pk["hour"])
+            insights.append({
+                "id": "peak_hour",
+                "category": "timing",
+                "severity": "info",
+                "title": f"Peak activity hour: {h:02d}:00–{h:02d}:59",
+                "summary": f"Highest sampled volume ({int(pk['tot']):,} tokens) occurs around {h:02d}:00.",
+                "metric_value": h,
+                "metric_label": "hour of day",
+                "recommendation": "Schedule heavy multi-agent runs right after 5-hour quota resets.",
+            })
+
+        # Compare each day against prior observations on the same weekday.
+        dated = sorted(d for d in day_tot if d != "prior")
+        if dated:
+            baseline_start = (dt.date.fromisoformat(dated[0]) - dt.timedelta(days=56)).isoformat()
+            baseline_where, baseline_params = _build_where(baseline_start, dated[-1], provider, account, model)
+            baseline = {str(r[0]): int(r[1] or 0) for r in conn.execute(f"SELECT date, SUM(total_tokens) FROM daily_totals WHERE {baseline_where} GROUP BY date", baseline_params)}
+            spikes = []
+            for day in dated:
+                current_date = dt.date.fromisoformat(day)
+                earlier = [baseline.get((current_date - dt.timedelta(days=7 * i)).isoformat()) for i in range(1, 9)]
+                earlier = [value for value in earlier if value is not None]
+                if len(earlier) >= 3:
+                    median = statistics.median(earlier)
+                    if median > 0 and day_tot[day] > 2 * median:
+                        spikes.append((day, day_tot[day], median))
+            if spikes:
+                sd, sv, median = max(spikes, key=lambda x: x[1] / x[2])
+                ratio = sv / median
+                insights.append({
+                    "id": "volume_anomaly",
+                    "category": "anomaly",
+                    "severity": "warning",
+                    "title": f"Usage spike on {sd} ({ratio:.1f}x weekday median)",
+                    "summary": f"Recorded {sv:,} tokens vs {int(median):,} median of prior observed matching weekdays.",
+                    "date": sd,
+                    "metric_value": round(ratio, 1),
+                    "metric_label": "x weekday median",
+                    "recommendation": "Review Timeline and Agent sessions on this date for runaway loops.",
+                })
+
+        # Quota exhaustion projection & scoped quota insights
+        today_s = dt.date.today().strftime("%Y-%m-%d")
+        week_s = (dt.date.today() - dt.timedelta(days=6)).strftime("%Y-%m-%d")
+        all_quotas = CORE.compute_quotas(conn, today_s, week_s)
+        scoped_quotas = [
+            qt
+            for qt in all_quotas
+            if (not provider or provider.lower() == "all" or str(qt.get("provider") or "") == provider)
+            and (not account or account.lower() == "all" or str(qt.get("account") or "") == account)
+        ]
+
+        # A. 5-hour window traffic light + weekly quota projection
+        for qt in scoped_quotas:
+            if not qt.get("active"):
+                continue
+            pct = float(qt.get("percent") or 0.0)
+            lbl_l = str(qt.get("label") or "").lower()
+            prov = str(qt.get("provider") or "")
+            if ("5-hour" in lbl_l or "5h" in lbl_l) and pct > 0.0:
+                pct100 = pct * 100.0
+                resets_in = qt.get("resets_in") or "unknown"
+                if pct100 < 60.0:
+                    sev = "positive"
+                    t_suffix = f"healthy ({pct100:.1f}%)"
+                    rec = "Use agy-flash / agy-low for routine tasks and agy (Orchestrator) for complex work."
+                elif pct100 < 80.0:
+                    sev = "warning"
+                    t_suffix = f"elevated ({pct100:.1f}%) — economy mode"
+                    rec = "Stop opening heavy models (Neon / hydrogen-high); stay on Flash / Hydrogen Low or offload to Argon / Codex."
+                else:
+                    sev = "critical"
+                    t_suffix = f"critical ({pct100:.1f}%) — offload now"
+                    rec = f"Avoid burning the remainder before reset ({resets_in}); switch to Argon (separate bucket) or Codex."
+                insights.append({
+                    "id": f"quota_traffic_light_{prov}",
+                    "category": "quota",
+                    "severity": sev,
+                    "title": f"{prov} {qt['label']} {t_suffix}",
+                    "summary": f"Resets in {resets_in}; est. remaining: {qt.get('est_remaining_tokens') or 0:,} tokens.",
+                    "metric_value": round(pct100, 1),
+                    "metric_label": "% 5h used",
+                    "recommendation": rec,
+                })
+            elif ("week" in lbl_l or "7-day" in lbl_l) and 0.70 <= pct < 1.0:
+                insights.append({
+                    "id": f"quota_proj_{prov}_{qt['label']}",
+                    "category": "quota",
+                    "severity": "warning" if pct < 0.90 else "critical",
+                    "title": f"{prov} {qt['label']} at {pct*100:.0f}%",
+                    "summary": f"Resets in {qt.get('resets_in') or 'unknown'}; est. remaining: {qt.get('est_remaining_tokens') or 0:,} tokens.",
+                    "metric_value": round(pct * 100.0, 1),
+                    "metric_label": "% used",
+                    "recommendation": "Switch to a lower-burn model or secondary account if approaching 95%.",
+                })
+
+        # B. 5h -> Weekly ratio & daily pacing
+        by_acct_q: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for qt in scoped_quotas:
+            if qt.get("active"):
+                by_acct_q.setdefault((str(qt.get("provider") or ""), str(qt.get("account") or "")), []).append(qt)
+        seen_ratio_prov: set[str] = set()
+        for (prov, _acct), qlist in by_acct_q.items():
+            if prov in seen_ratio_prov:
+                continue
+            h5_q = next(
+                (q for q in qlist if ("5-hour" in str(q.get("label") or "").lower() or "5h" in str(q.get("label") or "").lower()) and not any(k in str(q.get("label") or "").lower() for k in ("claude", "gpt"))),
+                None,
+            )
+            wk_q = next(
+                (q for q in qlist if ("week" in str(q.get("label") or "").lower() or "7-day" in str(q.get("label") or "").lower()) and not any(k in str(q.get("label") or "").lower() for k in ("argon", "claude", "gpt"))),
+                None,
+            )
+            if not h5_q or not wk_q:
+                continue
+            h5_pct = float(h5_q.get("percent") or 0.0)
+            wk_pct = float(wk_q.get("percent") or 0.0)
+            if h5_pct >= 0.05 and wk_pct >= 0.01:
+                raw_ratio = (wk_pct / h5_pct) * 100.0
+            elif h5_q.get("tokens_per_1pct") and wk_q.get("tokens_per_1pct"):
+                raw_ratio = (float(h5_q["tokens_per_1pct"]) / float(wk_q["tokens_per_1pct"])) * 100.0
+            else:
+                continue
+            week_per_5h = max(5.0, min(100.0, raw_ratio))
+            windows_per_week = 100.0 / week_per_5h
+            seen_ratio_prov.add(prov)
+            rec_pacing = (
+                "Pace at ~50–60% of one 5h window/day (~15–20% weekly) so quota lasts 7 days; use Codex or Argon for your second daily block."
+                if week_per_5h >= 22.0
+                else f"Quota spreads across ~{windows_per_week:.0f} full 5h windows/week — ideal for steady long coding sessions with high cache hit."
+            )
+            insights.append({
+                "id": f"window_to_weekly_ratio_{prov}",
+                "category": "quota",
+                "severity": "info",
+                "title": f"{prov.upper()} pacing: 1 full 5h window ≈ {week_per_5h:.1f}% of weekly",
+                "summary": f"About {windows_per_week:.1f} full 5h windows exhaust the 7-day quota ({h5_pct*100:.1f}% 5h → {wk_pct*100:.1f}% weekly).",
+                "metric_value": round(week_per_5h, 1),
+                "metric_label": "% weekly / 5h",
+                "recommendation": rec_pacing,
+            })
+
+        # C. High-burn / high-error model waste alert
+        _waste_models = {
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-tiered-xhigh",
+        }
+        waste_items = [(m, tok) for m, tok in model_tot.items() if m.lower() in _waste_models and tok > 0]
+        if waste_items:
+            waste_tok = sum(tok for _, tok in waste_items)
+            top_waste_model = max(waste_items, key=lambda x: x[1])[0]
+            waste_share = (100.0 * waste_tok / total_tok) if total_tok > 0 else 0.0
+            if waste_tok >= 5_000_000 or waste_share >= 15.0:
+                insights.append({
+                    "id": "heavy_model_waste",
+                    "category": "routing",
+                    "severity": "warning",
+                    "title": f"High-burn model share: {waste_share:.1f}% ({top_waste_model})",
+                    "summary": f"{waste_tok:,} tokens spent on models with high quota burn / error rate.",
+                    "metric_value": round(waste_share, 1),
+                    "metric_label": "% heavy burn",
+                    "recommendation": "Avoid gemini-4-hydrogen-high and tiered-xhigh: use gemini-3.8-flash-high (~4x cheaper), gemini-4-hydrogen-low (~2.2x cheaper), or gemini-4-neon-medium (same burn, ~5x fewer errors).",
+                })
+
+        # D. Low economy-tier (Flash / Low) share
+        _budget_re_ins = re.compile(
+            r"(?:^|[-_/])(flash|mini|nano|haiku|terra|deepseek|nemotron|low)(?:$|[-_/])",
+            re.IGNORECASE,
+        )
+        if total_tok >= 10_000_000:
+            light_tok = sum(tok for m, tok in model_tot.items() if _budget_re_ins.search(m))
+            light_share = 100.0 * light_tok / total_tok
+            if light_share < 20.0:
+                insights.append({
+                    "id": "missing_light_tier",
+                    "category": "efficiency",
+                    "severity": "warning",
+                    "title": f"Low economy-tier share: {light_share:.1f}% on Flash / Low",
+                    "summary": f"Only {light_tok:,} of {total_tok:,} tokens used Flash or Low-tier models.",
+                    "metric_value": round(light_share, 1),
+                    "metric_label": "% economy tier",
+                    "recommendation": "Start routine reads, searches, docs, and research subagents on Flash (agy-flash) and straightforward edits on Hydrogen Low (agy-low) or gpt-6.1-terra.",
+                })
+
+        # E. Idle quota buckets available for offload
+        has_high_quota = any(
+            qt.get("active") and float(qt.get("percent") or 0.0) >= 0.50
+            for qt in scoped_quotas
+        )
+        if has_high_quota:
+            active_accts = {
+                (str(qt.get("provider") or ""), str(qt.get("account") or ""))
+                for qt in scoped_quotas
+                if qt.get("active")
+            }
+            idle_list: list[str] = []
+            for qt in all_quotas:
+                if not qt.get("active"):
+                    continue
+                q_pair = (str(qt.get("provider") or ""), str(qt.get("account") or ""))
+                q_pct = float(qt.get("percent") or 0.0)
+                q_lbl = str(qt.get("label") or "")
+                if q_pair in active_accts and q_pct < 0.25 and ("week" in q_lbl.lower() or "7-day" in q_lbl.lower()):
+                    idle_list.append(f"{q_lbl} ({q_pct*100:.1f}%)")
+                elif q_pair not in active_accts and q_pct < 0.30 and ("week" in q_lbl.lower() or "7-day" in q_lbl.lower()):
+                    idle_list.append(f"{str(qt.get('provider') or '').upper()} {q_lbl} ({q_pct*100:.1f}%)")
+            if idle_list:
+                insights.append({
+                    "id": "idle_quota_buckets",
+                    "category": "quota",
+                    "severity": "positive",
+                    "title": f"Idle quota buckets available ({len(idle_list)})",
+                    "summary": " · ".join(idle_list[:3]),
+                    "metric_value": len(idle_list),
+                    "metric_label": "free buckets",
+                    "recommendation": "Offload work to idle pools when Gemini 5h exceeds 60–80%: use agy-argon / gemini-4-argon-medium for hard reasoning or Codex for long cached coding sessions.",
+                })
+
+        # F. Argon separate weekly bucket pacing
+        for qt in scoped_quotas:
+            if not qt.get("active"):
+                continue
+            pct = float(qt.get("percent") or 0.0)
+            if "argon" in str(qt.get("label") or "").lower() and pct >= 0.10:
+                insights.append({
+                    "id": "argon_bucket_pacing",
+                    "category": "quota",
+                    "severity": "info" if pct < 0.70 else "warning",
+                    "title": f"Argon weekly pool at {pct*100:.1f}% (separate bucket)",
+                    "summary": f"Separate 7-day pool (resets in {qt.get('resets_in') or 'unknown'}) — does not consume Gemini 5h/weekly quota.",
+                    "metric_value": round(pct * 100.0, 1),
+                    "metric_label": "% Argon weekly",
+                    "recommendation": "Argon is a smaller weekly reserve (~5 medium sessions/week). Save it for hard architecture/debugging, or run agy --model gemini-4-argon-medium when Gemini 5h hits 100%.",
+                })
+
+        # Third-party intelligence index vs cost insight
+        model_perf: list[tuple[str, int, int, float, float]] = []
+        agg_by_pm: dict[tuple[str, str], list[int]] = {}
+        for r in rows:
+            key = (str(r["provider"]), str(r["model"]))
+            cur = agg_by_pm.setdefault(key, [0, 0, 0, 0, 0])
+            cur[0] += int(r["inp"] or 0)
+            cur[1] += int(r["outp"] or 0)
+            cur[2] += int(r["cread"] or 0)
+            cur[3] += int(r["ccreate"] or 0)
+            cur[4] += int(r["tot"] or 0)
+        for (p, m), (ri, ro, rc, rcc, rt) in agg_by_pm.items():
+            if rt <= 0:
+                continue
+            intel_idx, coding_idx, _ = _lookup_model_benchmark(m)
+            if intel_idx is None or coding_idx is None:
+                continue
+            usd = CORE._estimate_usd(p, ri, ro, rc, rcc, rt, m)
+            cpm = usd / (rt / 1_000_000.0)
+            if cpm > 0:
+                model_perf.append((m, intel_idx, coding_idx, cpm, intel_idx / cpm))
+        if model_perf:
+            best_m, best_intel, best_coding, best_cpm, _ = max(model_perf, key=lambda x: x[4])
+            insights.append({
+                "id": "benchmark_quality_value",
+                "category": "quality",
+                "severity": "positive",
+                "title": f"Best quality-to-cost: {best_m} (IQ {best_intel}/100)",
+                "summary": f"Intelligence {best_intel}/100, Coding {best_coding}/100 at ${best_cpm:.2f}/M effective cost ({BENCHMARK_SOURCE_LABEL}).",
+                "metric_value": best_intel,
+                "metric_label": "intelligence index",
+                "intelligence_index": best_intel,
+                "coding_index": best_coding,
+                "benchmark_source": BENCHMARK_SOURCE_LABEL,
+                "recommendation": "Prefer high intelligence-per-dollar models for routine coding and reserve flagship tiers for hard reasoning.",
+            })
+
+        # Transcript error rate insight
+        err_stats = _collect_transcript_model_errors(start_s, end_s)
+        err_candidates = [
+            (m, steps, errs, round(100.0 * errs / steps, 2))
+            for m, (steps, errs) in err_stats.items()
+            if steps > 0 and errs > 0 and (not model_tot or m in model_tot)
+        ]
+        if not err_candidates and not model_tot and not provider and not model:
+            err_candidates = [
+                (m, steps, errs, round(100.0 * errs / steps, 2))
+                for m, (steps, errs) in err_stats.items()
+                if steps > 0 and errs > 0
+            ]
+        if err_candidates:
+            em, esteps, eerrs, erate = max(err_candidates, key=lambda x: (x[3], x[2]))
+            insights.append({
+                "id": "model_error_rate",
+                "category": "reliability",
+                "severity": "warning" if erate >= 5.0 else "info",
+                "title": f"Highest step error rate: {em} ({erate:.2f}%)",
+                "summary": f"Recorded {eerrs} failed steps across {esteps:,} attributed steps in transcript.jsonl.",
+                "metric_value": erate,
+                "metric_label": "% error rate",
+                "error_count": eerrs,
+                "error_rate_pct": erate,
+                "error_provenance": "transcript.jsonl (status == ERROR, attributed via preceding model step)",
+                "recommendation": "Inspect Agents & Sessions for repeated tool or quota errors on this model.",
+            })
+
+        # Workflow & multi-agent routing optimization (combining IQ/Coding index, cost/M, usage, and error rate)
+        routing_recs: list[dict[str, Any]] = []
+        enriched_models: list[dict[str, Any]] = []
+        simulator_models: list[dict[str, Any]] = []
+        for (p, m), (ri, ro, rc, rcc, rt) in agg_by_pm.items():
+            if rt <= 0:
+                continue
+            if m not in ("all-models", "historical", "daily-aggregate", "unknown"):
+                (input_rate, output_rate, cache_rate), _ = CORE._model_pricing_and_role(p, m)
+                matched_quota = CORE._match_quota_for_model(p, m, scoped_quotas) or {}
+                simulator_models.append(
+                    {"provider": p, "model": m, "input_rate": input_rate,
+                     "output_rate": output_rate, "cache_rate": cache_rate,
+                     "quota_tokens_per_pct": matched_quota.get("tokens_per_1pct"),
+                     "quota_reference_cost_per_m": matched_quota.get("avg_cost_per_m")}
+                )
+            intel_idx, coding_idx, _ = _lookup_model_benchmark(m)
+            if intel_idx is None or coding_idx is None:
+                continue
+            usd = CORE._estimate_usd(p, ri, ro, rc, rcc, rt, m)
+            cpm = round(usd / (rt / 1_000_000.0), 3)
+            es, ee = err_stats.get(m, (0, 0))
+            erate_m = round(100.0 * ee / es, 2) if es > 0 else None
+            enriched_models.append({
+                "provider": p,
+                "model": m,
+                "tokens": rt,
+                "share_pct": round(100.0 * rt / total_tok, 1) if total_tok > 0 else 0.0,
+                "cost_per_m": cpm,
+                "intelligence_index": intel_idx,
+                "coding_index": coding_idx,
+                "error_rate_pct": erate_m,
+                "iq_per_dollar": (intel_idx / cpm) if cpm > 0 else 0.0,
+            })
+
+        if enriched_models:
+            # 1. Subagent / high-volume worker: best IQ/dollar with low error rate (< 2% or None)
+            reliable = [x for x in enriched_models if x["error_rate_pct"] is None or x["error_rate_pct"] < 2.0]
+            worker_pool = reliable or enriched_models
+            best_worker = max(worker_pool, key=lambda x: x["iq_per_dollar"])
+            routing_recs.append({
+                "role": "Subagents & routine edits",
+                "recommended_model": best_worker["model"],
+                "intelligence_index": best_worker["intelligence_index"],
+                "coding_index": best_worker["coding_index"],
+                "cost_per_m": best_worker["cost_per_m"],
+                "error_rate_pct": best_worker["error_rate_pct"],
+                "rationale": (
+                    f"Highest quality-per-dollar ({best_worker['iq_per_dollar']:.1f} IQ/$) at "
+                    f"${best_worker['cost_per_m']:.2f}/M"
+                    + (f" and {best_worker['error_rate_pct']:.2f}% error rate." if best_worker["error_rate_pct"] is not None else ".")
+                ),
+            })
+
+            # 2. Balanced primary coding: Coding >= 77 with best IQ/dollar among reliable models
+            coding_pool = [x for x in worker_pool if x["coding_index"] >= 77]
+            if coding_pool:
+                best_coder = max(coding_pool, key=lambda x: x["iq_per_dollar"])
+                routing_recs.append({
+                    "role": "Primary coding & PRs",
+                    "recommended_model": best_coder["model"],
+                    "intelligence_index": best_coder["intelligence_index"],
+                    "coding_index": best_coder["coding_index"],
+                    "cost_per_m": best_coder["cost_per_m"],
+                    "error_rate_pct": best_coder["error_rate_pct"],
+                    "rationale": (
+                        f"Coding {best_coder['coding_index']}/100 at ${best_coder['cost_per_m']:.2f}/M "
+                        f"({best_coder['share_pct']}% of period tokens)"
+                        + (f", {best_coder['error_rate_pct']:.2f}% error rate." if best_coder["error_rate_pct"] is not None else ".")
+                    ),
+                })
+
+            # 3. Heavy / complex reasoning or high-error-rate alert
+            heavy = max(enriched_models, key=lambda x: (x["intelligence_index"], x["coding_index"]))
+            if heavy["model"] != best_worker["model"]:
+                routing_recs.append({
+                    "role": "Hard architecture & audits",
+                    "recommended_model": heavy["model"],
+                    "intelligence_index": heavy["intelligence_index"],
+                    "coding_index": heavy["coding_index"],
+                    "cost_per_m": heavy["cost_per_m"],
+                    "error_rate_pct": heavy["error_rate_pct"],
+                    "rationale": (
+                        f"Top intelligence ({heavy['intelligence_index']}/100, Coding {heavy['coding_index']}/100) "
+                        f"at ${heavy['cost_per_m']:.2f}/M — reserve for complex planning/audits."
+                    ),
+                })
+
+            summary_parts = [f"{r['role']} → {r['recommended_model']} (IQ {r['intelligence_index']}, ${r['cost_per_m']:.2f}/M)" for r in routing_recs]
+            insights.append({
+                "id": "workflow_routing_optimization",
+                "category": "routing",
+                "severity": "positive",
+                "title": "Workflow & multi-agent routing optimization",
+                "summary": " • ".join(summary_parts),
+                "metric_value": round(best_worker["iq_per_dollar"], 1),
+                "metric_label": "best IQ / $",
+                "benchmark_source": BENCHMARK_SOURCE_LABEL,
+                "routing_recommendations": routing_recs,
+                "recommendation": (
+                    f"Route subagent/search fan-outs to {best_worker['model']} (${best_worker['cost_per_m']:.2f}/M) "
+                    + (f"and reserve {heavy['model']} (${heavy['cost_per_m']:.2f}/M) for final reviews." if heavy["model"] != best_worker["model"] else "for optimal cost/quality balance.")
+                ),
+            })
+
+        return {
+            "status": "ok",
+            "period": period,
+            "start": start_s,
+            "end": end_s,
+            "benchmark_source": BENCHMARK_SOURCE_LABEL,
+            "models": simulator_models,
+            "routing_recommendations": routing_recs,
+            "insights": insights,
+            "updated_at": dt.datetime.now().isoformat(),
+        }
+    finally:
+        conn.close()
+
+
+def _csv_safe(val: str) -> str:
+    return "'" + val if val and val[0] in ("=", "+", "-", "@", "\t", "\r") else val
+
+
+def api_export(q: dict[str, str], fmt: str) -> tuple[bytes, str, str]:
+    period = q.get("period", "month")
+    safe_period = re.sub(r"[^A-Za-z0-9_-]+", "", period) or "custom"
+    provider = q.get("provider", "")
+    account = q.get("account", "")
+    model = q.get("model", "")
+    anonymize = q.get("anonymize", "0") == "1"
+
+    cfg = _load_config_ro()
+    conn = _open_ro_db(TOKENS_DB_PATH)
+    if conn is None:
+        err = json.dumps({"status": "error", "error": "tokens.db not found"}).encode("utf-8")
+        return err, "application/json; charset=utf-8", "error.json"
+
+    try:
+        currency, usd_brl = _get_currency_and_rate(conn, cfg)
+        start_s, end_s, _, _, _, _ = _resolve_period_bounds(q, "month", int(cfg.get("custom_days", 14)))
+        where, params = _build_where(start_s, end_s, provider, account, model)
+        rows = conn.execute(
+            f"""
+            SELECT date, provider, account, model,
+                   input_tokens, output_tokens, cache_read_tokens,
+                   cache_creation_tokens, total_tokens
+            FROM daily_totals
+            WHERE {where}
+            ORDER BY date DESC, total_tokens DESC
+            """,
+            params,
+        ).fetchall()
+
+        anon_map: dict[str, str] = {}
+        export_rows: list[dict[str, Any]] = []
+        for r in rows:
+            p = str(r["provider"])
+            acc = str(r["account"])
+            if anonymize:
+                if acc not in anon_map:
+                    anon_map[acc] = f"account-{len(anon_map) + 1}"
+                acc = anon_map[acc]
+            m = str(r["model"])
+            ri = int(r["input_tokens"] or 0)
+            ro = int(r["output_tokens"] or 0)
+            rc = int(r["cache_read_tokens"] or 0)
+            rk = int(r["cache_creation_tokens"] or 0)
+            rt = int(r["total_tokens"] or 0)
+            usd = round(CORE._estimate_usd(p, ri, ro, rc, rk, rt, m), 4)
+            export_rows.append({
+                "date": str(r["date"]),
+                "provider": p,
+                "account": acc,
+                "model": m,
+                "input_tokens": ri,
+                "output_tokens": ro,
+                "cache_read_tokens": rc,
+                "cache_creation_tokens": rk,
+                "total_tokens": rt,
+                "est_api_usd": usd,
+            })
+
+        if fmt == "csv":
+            buf = io.StringIO()
+            writer = csv.DictWriter(
+                buf,
+                fieldnames=[
+                    "date", "provider", "account", "model",
+                    "input_tokens", "output_tokens", "cache_read_tokens",
+                    "cache_creation_tokens", "total_tokens", "est_api_usd",
+                ],
+            )
+            writer.writeheader()
+            for er in export_rows:
+                writer.writerow({
+                    **er,
+                    "provider": _csv_safe(er["provider"]),
+                    "account": _csv_safe(er["account"]),
+                    "model": _csv_safe(er["model"]),
+                })
+            return (
+                buf.getvalue().encode("utf-8"),
+                "text/csv; charset=utf-8",
+                f"omatokens-export-{safe_period}.csv",
+            )
+
+        payload = {
+            "status": "ok",
+            "exported_at": dt.datetime.now().isoformat(),
+            "period": period,
+            "filters": {"period": period, "provider": provider or "all", "account": (anon_map.get(account, "filtered-account") if anonymize and account and account.lower() != "all" else account or "all"), "model": model or "all", "anonymize": anonymize},
+            "currency": currency,
+            "exchange_rate": usd_brl,
+            "rate_table_version": CORE.RATE_TABLE_VERSION,
+            "row_count": len(export_rows),
+            "rows": export_rows,
+        }
+        return (
+            json.dumps(payload, indent=2).encode("utf-8"),
+            "application/json; charset=utf-8",
+            f"omatokens-export-{safe_period}.json",
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# HTTP Server
+# ---------------------------------------------------------------------------
+
+class AnalyticsHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 10
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Keep stdout/stderr quiet unless debugging
+        pass
+
+    def _send_bytes(self, status: int, body: bytes, content_type: str, extra_headers: dict[str, str] | None = None) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+
+    def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self._send_bytes(
+            status,
+            body,
+            "application/json; charset=utf-8",
+            {"Cache-Control": "no-store"},
+        )
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        q = {k: v[0] for k, v in qs.items() if v}
+
+        try:
+            if path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/api/health":
+                self._send_json(api_health())
+                return
+            if path == "/api/filters":
+                self._send_json(api_filters())
+                return
+            if path == "/api/overview":
+                self._send_json(api_overview(q))
+                return
+            if path == "/api/models":
+                self._send_json(api_models(q))
+                return
+            if path == "/api/quota_history":
+                self._send_json(api_quota_history(q))
+                return
+            if path == "/api/weekly_compare":
+                self._send_json(api_weekly_compare(q))
+                return
+            if path == "/api/agents":
+                self._send_json(api_agents(q))
+                return
+            if path == "/api/costs":
+                self._send_json(api_costs(q))
+                return
+            if path == "/api/timeline":
+                self._send_json(api_timeline(q))
+                return
+            if path == "/api/timeline/bucket":
+                self._send_json(api_timeline_bucket(q))
+                return
+            if path == "/api/heatmap":
+                self._send_json(api_heatmap(q))
+                return
+            if path == "/api/insights":
+                self._send_json(api_insights(q))
+                return
+            if path == "/api/export.csv":
+                body, ctype, fname = api_export(q, "csv")
+                if fname == "error.json":
+                    self._send_bytes(HTTPStatus.SERVICE_UNAVAILABLE, body, ctype, {"Cache-Control": "no-store"})
+                    return
+                self._send_bytes(HTTPStatus.OK, body, ctype, {
+                    "Content-Disposition": f'attachment; filename="{fname}"',
+                    "Cache-Control": "no-store",
+                })
+                return
+            if path == "/api/export.json":
+                body, ctype, fname = api_export(q, "json")
+                if fname == "error.json":
+                    self._send_bytes(HTTPStatus.SERVICE_UNAVAILABLE, body, ctype, {"Cache-Control": "no-store"})
+                    return
+                self._send_bytes(HTTPStatus.OK, body, ctype, {
+                    "Content-Disposition": f'attachment; filename="{fname}"',
+                    "Cache-Control": "no-store",
+                })
+                return
+            if path.startswith("/api/"):
+                self._send_json({"status": "error", "error": f"Unknown endpoint: {path}"}, HTTPStatus.NOT_FOUND)
+                return
+
+            self._serve_static(path)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        except Exception as exc:
+            self._send_json({"status": "error", "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _serve_static(self, req_path: str) -> None:
+        web_root = _ACTIVE_WEB_DIR.resolve()
+        rel = req_path.lstrip("/")
+        if not rel:
+            rel = "index.html"
+        target = (web_root / rel).resolve()
+        try:
+            target.relative_to(web_root)
+        except ValueError:
+            self._send_json({"status": "error", "error": "Forbidden"}, HTTPStatus.FORBIDDEN)
+            return
+
+        if target.is_dir():
+            target = target / "index.html"
+
+        if not target.exists() or not target.is_file():
+            self._send_bytes(
+                HTTPStatus.NOT_FOUND,
+                b"Not Found",
+                "text/plain; charset=utf-8",
+            )
+            return
+
+        ctype, _ = mimetypes.guess_type(str(target))
+        if target.suffix == ".js":
+            ctype = "application/javascript; charset=utf-8"
+        elif target.suffix == ".css":
+            ctype = "text/css; charset=utf-8"
+        elif target.suffix == ".html":
+            ctype = "text/html; charset=utf-8"
+        elif not ctype:
+            ctype = "application/octet-stream"
+
+        data = target.read_bytes()
+        self._send_bytes(HTTPStatus.OK, data, ctype, {"Cache-Control": "no-cache"})
+
+
+# ---------------------------------------------------------------------------
+# Single-instance PID Guard
+# ---------------------------------------------------------------------------
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _is_server_healthy(host: str, port: int) -> bool:
+    url = f"http://{host}:{port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=1.0) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("status") == "ok"
+    except Exception:
+        pass
+    return False
+
+
+def _read_pid_file() -> tuple[int, int]:
+    if not PID_PATH.exists():
+        return 0, 0
+    try:
+        raw = PID_PATH.read_text(encoding="utf-8").strip()
+        if raw.startswith("{"):
+            obj = json.loads(raw)
+            return int(obj.get("pid") or 0), int(obj.get("port") or 0)
+        return int(raw), DEFAULT_PORT
+    except Exception:
+        return 0, 0
+
+
+def _write_pid_file(pid: int, port: int) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PID_PATH.write_text(json.dumps({"pid": pid, "port": port}), encoding="utf-8")
+
+
+def _cleanup_pid_file() -> None:
+    try:
+        pid, _ = _read_pid_file()
+        if pid == os.getpid() and PID_PATH.exists():
+            PID_PATH.unlink()
+    except Exception:
+        pass
+
+
+def _handle_signal(_signum: int, _frame: Any) -> None:
+    if _SERVER_REF is not None:
+        threading.Thread(target=_SERVER_REF.shutdown, daemon=True).start()
+
+
+def main(argv: list[str] | None = None) -> int:
+    global _SERVER_REF, _ACTIVE_PORT, _ACTIVE_WEB_DIR
+
+    parser = argparse.ArgumentParser(description="omatokens-web: Token Meter Premium Analytics server")
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind host (default: {DEFAULT_HOST})")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
+    parser.add_argument("--web-dir", default=str(DEFAULT_WEB_DIR), help="Static web root directory")
+    args = parser.parse_args(argv)
+
+    _ACTIVE_PORT = args.port
+    _ACTIVE_WEB_DIR = Path(args.web_dir)
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        existing_pid, existing_port = _read_pid_file()
+        if existing_pid and _is_pid_alive(existing_pid):
+            check_port = existing_port or args.port
+            if _is_server_healthy(args.host, check_port):
+                print(f"omatokens-web: already running (pid={existing_pid}, url=http://{args.host}:{check_port})")
+                return 0
+
+        try:
+            ThreadingHTTPServer.allow_reuse_address = True
+            ThreadingHTTPServer.block_on_close = False
+            ThreadingHTTPServer.daemon_threads = True
+            server = ThreadingHTTPServer((args.host, args.port), AnalyticsHandler)
+        except OSError as exc:
+            if _is_server_healthy(args.host, args.port):
+                print(f"omatokens-web: already healthy at http://{args.host}:{args.port}")
+                return 0
+            print(f"omatokens-web: failed to bind {args.host}:{args.port}: {exc}", file=sys.stderr)
+            return 1
+
+        _SERVER_REF = server
+        _write_pid_file(os.getpid(), args.port)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    print(f"omatokens-web: serving http://{args.host}:{args.port} (web={_ACTIVE_WEB_DIR})", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+        _cleanup_pid_file()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Local account switcher. Credentials stay in the desktop Secret Service."""
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+HOME = Path.home()
+STATE = HOME / ".local/share/omarchy-tokens"
+CATALOG = STATE / "switch-accounts.json"
+AUTH = HOME / ".codex/auth.json"
+AGY_AUTH = HOME / ".gemini/antigravity-cli/antigravity-oauth-token"
+SECRET = os.environ.get("OMATOKENS_SECRET_TOOL", "secret-tool")
+
+
+class NoActiveLogin(RuntimeError):
+    pass
+
+
+def command(args, data=None):
+    p = subprocess.run([SECRET, *args], input=data, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=10)
+    if p.returncode:
+        if args[0] == "lookup" and not p.stderr.strip():
+            raise NoActiveLogin("Credencial não encontrada")
+        raise RuntimeError("Chaveiro indisponível ou credencial ausente")
+    return p.stdout
+
+
+def account(provider, data):
+    try:
+        obj = json.loads(data)
+        if provider == "agy":
+            email = obj.get("id_token_email")
+        else:
+            token = obj["tokens"]["id_token"].split(".")[1]
+            payload = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+            email = payload.get("email") or payload.get("preferred_username")
+        if not isinstance(email, str) or not email.strip() or len(email) > 256:
+            raise ValueError()
+        return email.strip()
+    except Exception:
+        raise RuntimeError("Não foi possível identificar a conta autenticada") from None
+
+
+def live(provider):
+    if provider == "agy":
+        if AGY_AUTH.is_file():
+            return AGY_AUTH.read_bytes()
+        return command(["lookup", "service", "gemini", "username", "antigravity"])
+    try:
+        return AUTH.read_bytes()
+    except FileNotFoundError:
+        raise NoActiveLogin("Login Codex não encontrado em auth.json") from None
+
+
+def key(provider, email):
+    return hashlib.sha256((provider + "\0" + email.casefold()).encode()).hexdigest()
+
+
+def save_secret(provider, email, data):
+    command(["store", "--label=Token Meter account", "application", "omarchy-token-meter",
+             "provider", provider, "account-id", key(provider, email)], data)
+
+
+def get_secret(provider, email):
+    return command(["lookup", "application", "omarchy-token-meter", "provider", provider,
+                    "account-id", key(provider, email)])
+
+
+def atomic(path, content):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".omatokens-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def catalog():
+    if not CATALOG.exists():
+        return []
+    data = json.loads(CATALOG.read_text())
+    if not isinstance(data, list) or len(data) > 200:
+        raise RuntimeError("Catálogo de contas inválido")
+    return [x for x in data if isinstance(x, dict) and x.get("provider") in ("codex", "agy")
+            and isinstance(x.get("email"), str) and len(x["email"]) <= 256]
+
+
+def remember(items, provider, email, data):
+    save_secret(provider, email, data)
+    if not any(x["provider"] == provider and x["email"].casefold() == email.casefold() for x in items):
+        items.append({"provider": provider, "email": email})
+        atomic(CATALOG, json.dumps(items, ensure_ascii=False).encode())
+
+
+def sync():
+    cli = Path(__file__).resolve().with_name("omatokens")
+    p = subprocess.run([sys.executable, str(cli), "sync"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=60)
+    if p.returncode:
+        raise RuntimeError("Não foi possível sincronizar o consumo antes da troca")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("action", choices=["list", "save", "switch"])
+    p.add_argument("provider", nargs="?", choices=["codex", "agy"])
+    p.add_argument("email", nargs="?")
+    args = p.parse_args()
+    if args.action != "list" and not args.provider:
+        p.error("provider required")
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "account-switch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        items = catalog()
+        if args.action == "save":
+            data = live(args.provider)
+            email = account(args.provider, data)
+            remember(items, args.provider, email, data)
+            print(json.dumps({"ok": True, "message": "Conta salva no chaveiro"}))
+        elif args.action == "switch":
+            matches = [x for x in items if x["provider"] == args.provider and x["email"] == args.email]
+            if not matches:
+                raise RuntimeError("Conta não cadastrada")
+            target = get_secret(args.provider, args.email)
+            if account(args.provider, target).casefold() != args.email.casefold():
+                raise RuntimeError("Credencial salva não corresponde à conta")
+            try:
+                current = live(args.provider)
+            except NoActiveLogin:
+                current = None
+            current_email = account(args.provider, current) if current else ""
+            if current_email.casefold() != args.email.casefold():
+                sync()
+                if current:
+                    remember(items, args.provider, current_email, current)
+                # Check again immediately before writing to avoid overwriting a new login.
+                try:
+                    latest = live(args.provider)
+                except NoActiveLogin:
+                    latest = None
+                if latest != current:
+                    raise RuntimeError("Login mudou durante a operação; tente novamente")
+                def write_live(data):
+                    if args.provider == "agy":
+                        atomic(AGY_AUTH, data)
+                        command(["store", "--label=Antigravity", "service", "gemini", "username", "antigravity"], data)
+                    else:
+                        atomic(AUTH, data)
+                try:
+                    write_live(target)
+                    if account(args.provider, live(args.provider)).casefold() != args.email.casefold():
+                        raise RuntimeError("Não foi possível verificar a troca")
+                    if args.provider == "codex":
+                        restart = subprocess.run(["codex", "app-server", "daemon", "restart"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+                        if restart.returncode:
+                            raise RuntimeError("Falhou reinício do Codex app-server daemon; a troca não foi concluída")
+                except Exception:
+                    # Restore only when the target is still live; do not overwrite a
+                    # concurrent login performed by the user.
+                    try:
+                        if current and live(args.provider).strip() == target.strip():
+                            write_live(current)
+                    except Exception:
+                        pass
+                    raise
+            if current_email.casefold() == args.email.casefold():
+                message = "Conta já está ativa."
+            elif args.provider == "codex":
+                message = "Conta trocada. Codex app-server daemon reiniciado; reinicie sessões abertas."
+            else:
+                message = "Conta trocada. Reinicie sessões abertas do Antigravity."
+            print(json.dumps({"ok": True, "message": message}))
+        else:
+            active = {}
+            for provider in ("codex", "agy"):
+                try:
+                    active[provider] = account(provider, live(provider))
+                except RuntimeError:
+                    active[provider] = ""
+            for item in items:
+                item["active"] = item["email"].casefold() == active[item["provider"]].casefold()
+            print(json.dumps({"ok": True, "accounts": items, "active": active}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"ok": False, "message": str(exc)}, ensure_ascii=False))
+        sys.exit(1)
