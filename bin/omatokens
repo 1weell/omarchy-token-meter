@@ -326,6 +326,8 @@ def get_db() -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
         CREATE INDEX IF NOT EXISTS idx_samples_date ON samples(date);
+        CREATE INDEX IF NOT EXISTS idx_samples_provider_account_date_model
+            ON samples(provider, account, date, model);
         CREATE INDEX IF NOT EXISTS idx_samples_prov_acct_ts ON samples(provider, account, ts);
 
         CREATE TABLE IF NOT EXISTS daily_totals (

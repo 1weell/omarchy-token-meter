@@ -127,6 +127,16 @@ _ACTIVE_PORT = DEFAULT_PORT
 _ACTIVE_WEB_DIR = DEFAULT_WEB_DIR
 
 
+def _static_content_type(target: Path) -> str:
+    if target.suffix in (".js", ".mjs"):
+        return "application/javascript; charset=utf-8"
+    if target.suffix == ".css":
+        return "text/css; charset=utf-8"
+    if target.suffix == ".html":
+        return "text/html; charset=utf-8"
+    return mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+
+
 def _manual_task_summary(start: str, end: str, provider: str, account: str, model: str) -> list[dict[str, Any]]:
     # Records have no account identity, so account-filtered attribution is unavailable.
     if account and account.lower() != "all":
@@ -3333,15 +3343,7 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             )
             return
 
-        ctype, _ = mimetypes.guess_type(str(target))
-        if target.suffix == ".js":
-            ctype = "application/javascript; charset=utf-8"
-        elif target.suffix == ".css":
-            ctype = "text/css; charset=utf-8"
-        elif target.suffix == ".html":
-            ctype = "text/html; charset=utf-8"
-        elif not ctype:
-            ctype = "application/octet-stream"
+        ctype = _static_content_type(target)
 
         data = target.read_bytes()
         self._send_bytes(HTTPStatus.OK, data, ctype, {"Cache-Control": "no-cache"})

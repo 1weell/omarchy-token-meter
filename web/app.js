@@ -1,4 +1,5 @@
 import { T, tr, lang, locale, setLang, startI18n } from "/i18n.js";
+import { shouldPauseAutoRefresh } from "/refresh.mjs";
 /* Omarchy Token Meter — Analytics Dashboard (Zero-Build Vanilla ES6) */
 
 const VIEW_TITLES = {
@@ -3397,7 +3398,7 @@ function init() {
     if (state.countdown <= 0) {
       resetCountdown();
       const ae = document.activeElement;
-      const editing = ae && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName) && (el.contentRoot.contains(ae) || el.detailDrawer.contains(ae));
+      const editing = shouldPauseAutoRefresh(ae);
       if (!editing) {
         loadHealthAndFilters();
         loadActiveView();
