@@ -67,39 +67,36 @@ PROVIDER_RATES_PER_M: dict[str, tuple[float, float, float]] = {
 # Per-model pricing overrides & role hints (matched in order, case-insensitive substring)
 MODEL_RATE_RULES: tuple[tuple[str, tuple[float, float, float], str], ...] = (
     ("flash-lite", (0.10, 0.40, 0.025), "Fast & cheap"),
-    ("flash-low", (0.15, 0.60, 0.0375), "Fast & cheap"),
-    ("flash", (0.30, 2.50, 0.075), "Fast & cheap"),
-    ("hydrogen-low", (0.80, 4.00, 0.08), "Everyday coding"),
-    ("hydrogen-medium", (1.25, 8.00, 0.125), "Balanced coding"),
-    ("hydrogen-tiered-xhigh", (2.50, 14.00, 0.25), "Deep reasoning"),
-    ("hydrogen-tiered-high", (2.00, 12.00, 0.20), "Deep reasoning"),
-    ("hydrogen-high", (2.00, 12.00, 0.20), "Deep reasoning"),
-    ("hydrogen", (1.25, 8.00, 0.125), "Balanced coding"),
-    ("neon-high", (2.50, 15.00, 0.25), "Complex coding"),
-    ("neon", (1.50, 10.00, 0.15), "Coding & design"),
-    ("carbon", (2.00, 12.00, 0.20), "Heavy coding"),
+    ("flash", (0.75, 3.75, 0.075), "Fast & cheap"),
+    ("hydrogen", (1.50, 7.50, 0.15), "Everyday coding"),
+    ("neon", (3.00, 15.00, 0.30), "Planning & design"),
+    ("carbon", (4.00, 20.00, 0.40), "Heavy reasoning"),
     ("argon", (4.00, 20.00, 0.40), "Flagship / Ultra"),
     ("gemini-2.5-pro", (1.25, 10.00, 0.125), "Coding & design"),
     ("gemini-pro", (1.25, 10.00, 0.125), "Coding & design"),
+    ("opus-5-5", (4.00, 20.00, 0.20), "Heavy reasoning"),
     ("opus", (15.00, 75.00, 1.50), "Heavy reasoning"),
+    ("sonnet-5-5", (2.00, 10.00, 0.20), "Coding & review"),
     ("sonnet", (3.00, 15.00, 0.30), "Coding & review"),
-    ("haiku", (0.80, 4.00, 0.08), "Fast & cheap"),
-    ("codex-auto-review", (1.25, 5.00, 0.125), "Auto review"),
-    ("terra", (0.60, 2.40, 0.06), "Fast & cheap"),
-    ("luna", (1.75, 7.00, 0.175), "Balanced coding"),
-    ("sol", (2.50, 10.00, 0.25), "Coding & agents"),
+    ("haiku", (1.00, 5.00, 0.10), "Fast & cheap"),
+    ("codex-auto-review", (1.00, 5.00, 0.10), "Auto review"),
+    ("terra", (1.00, 5.00, 0.10), "Computer-use & review"),
+    ("luna", (0.10, 0.50, 0.01), "High-volume coding"),
+    ("sol", (2.00, 10.00, 0.20), "Coding & agents"),
     ("mini", (0.40, 1.60, 0.04), "Fast & cheap"),
     ("nano", (0.15, 0.60, 0.015), "Fast & cheap"),
     ("gpt-5", (2.50, 10.00, 0.25), "Coding & agents"),
-    ("nemotron", (0.40, 1.20, 0.04), "Budget open model"),
-    ("deepseek", (0.30, 1.10, 0.03), "Budget open model"),
+    ("nemotron", (0.60, 2.40, 0.06), "Budget open model"),
+    ("glm-5.3-flash", (0.30, 1.10, 0.03), "Budget open model"),
+    ("glm-5.3", (1.40, 4.40, 0.26), "Open reasoning"),
+    ("deepseek", (0.66, 1.98, 0.07), "Budget open model"),
     ("qwen", (0.30, 1.10, 0.03), "Budget open model"),
     ("o3", (10.00, 40.00, 2.50), "Deep reasoning"),
     ("o1", (15.00, 60.00, 7.50), "Deep reasoning"),
 )
 
-RATE_TABLE_VERSION = "2026-11-21"
-RATE_TABLE_SOURCE = "Estimated API-equivalent rates (MODEL_RATE_RULES)"
+RATE_TABLE_VERSION = "2026-12-02"
+RATE_TABLE_SOURCE = "Artificial Analysis & provider API rates (2026-12-02)"
 
 _RUNNING = True
 _LAST_AGY_REFRESH = 0.0

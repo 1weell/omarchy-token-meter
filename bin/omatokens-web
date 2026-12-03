@@ -13,6 +13,8 @@ import collections
 import csv
 import datetime as dt
 import fcntl
+import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import io
@@ -21,8 +23,11 @@ import mimetypes
 import os
 import re
 import signal
+import secrets
 import sqlite3
+import stat
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +36,7 @@ import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 
@@ -42,8 +48,20 @@ DEFAULT_WEB_DIR = REPO_DIR / "web"
 HOME = Path.home()
 XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share"))
 DATA_DIR = XDG_DATA / "omarchy-tokens"
+TOKEN_PATH = DATA_DIR / "web.token"
 PID_PATH = DATA_DIR / "web.pid"
 LOCK_PATH = DATA_DIR / "web.lock"
+SESSION_COOKIE_NAME = "omatokens_session"
+SESSION_TTL_SECONDS = 7 * 24 * 3600
+MAX_AUTH_BODY_BYTES = 4096
+LOGIN_RATE_LIMIT_MAX = 10
+LOGIN_RATE_LIMIT_WINDOW_S = 60.0
+_ACTIVE_HOST = "127.0.0.1"
+_ACTIVE_TOKEN = ""
+_REVOKED_NONCES_LOCK = threading.Lock()
+_REVOKED_NONCES: dict[str, int] = {}
+_LOGIN_FAIL_LOCK = threading.Lock()
+_LOGIN_FAILURES: dict[str, list[float]] = {}
 
 AGY_DIR = Path(os.environ.get("AGY_DIR") or (HOME / ".gemini" / "antigravity-cli"))
 CONV_DB_PATH = AGY_DIR / "conversation_summaries.db"
@@ -51,6 +69,264 @@ BRAIN_DIR = AGY_DIR / "brain"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+
+
+def _ensure_private_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing symlink directory: {path}")
+    own_data_dir = path.absolute() == DATA_DIR.absolute()
+    missing = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            os.chmod(directory, 0o700)
+    if path.is_symlink() or not path.is_dir():
+        raise RuntimeError(f"Unsafe data directory: {path}")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if own_data_dir:
+        os.chmod(path, 0o700)
+    elif mode & 0o002 and not mode & stat.S_ISVTX:
+        raise RuntimeError(f"Refusing insecure world-writable directory: {path}")
+
+
+def _write_private_file(path: Path, content: str) -> None:
+    _ensure_private_dir(path.parent)
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing symlink file: {path}")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _read_existing_token(token_path: Path | None = None) -> str:
+    path = token_path or TOKEN_PATH
+    if path.is_symlink():
+        raise RuntimeError("Refusing symlink token file")
+    st = path.stat()
+    if st.st_uid != os.getuid() or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("Unsafe token file owner or type")
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        os.chmod(path, 0o600)
+    token = path.read_text(encoding="utf-8").strip()
+    if len(token) < 40:
+        raise RuntimeError("Invalid token file")
+    return token
+
+
+def _load_or_create_token(token_path: Path | None = None, *, rotate: bool = False) -> str:
+    path = token_path or TOKEN_PATH
+    _ensure_private_dir(path.parent)
+    lock_path = path.with_name(path.name + ".lock")
+    if lock_path.is_symlink():
+        raise RuntimeError("Refusing symlink token lock file")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_path, flags, 0o600)
+    try:
+        lock_stat = os.fstat(lock_fd)
+        if lock_stat.st_uid != os.getuid() or not stat.S_ISREG(lock_stat.st_mode):
+            raise RuntimeError("Unsafe token lock file owner or type")
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if path.is_symlink():
+            raise RuntimeError("Refusing symlink token file")
+        if path.exists() and not rotate:
+            return _read_existing_token(path)
+        token = secrets.token_urlsafe(32)
+        _write_private_file(path, token + "\n")
+        return token
+    finally:
+        os.close(lock_fd)
+
+
+def _revoked_nonces_path() -> Path:
+    return TOKEN_PATH.with_name(TOKEN_PATH.name + ".revoked.json")
+
+
+def _revocation_lock_path() -> Path:
+    path = _revoked_nonces_path()
+    return path.with_name(path.name + ".lock")
+
+
+def _read_revoked_nonces() -> dict[str, int]:
+    path = _revoked_nonces_path()
+    if path.is_symlink():
+        raise RuntimeError("Refusing symlink revoked-nonces file")
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return {}
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Unsafe revoked-nonces file owner or type")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = None
+            payload = json.load(handle)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if not isinstance(payload, dict):
+        raise RuntimeError("Invalid revoked-nonces file")
+    result: dict[str, int] = {}
+    for nonce, expiry in payload.items():
+        if isinstance(nonce, str) and isinstance(expiry, int) and not isinstance(expiry, bool):
+            result[nonce] = expiry
+        else:
+            raise RuntimeError("Invalid revoked-nonces entry")
+    return result
+
+
+def _persist_revoked_nonces(nonces: dict[str, int]) -> None:
+    path = _revoked_nonces_path()
+    lock_path = _revocation_lock_path()
+    if lock_path.is_symlink():
+        raise RuntimeError("Refusing symlink revoked-nonces lock file")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Unsafe revoked-nonces lock file owner or type")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current = _read_revoked_nonces()
+        current.update(nonces)
+        now = int(time.time())
+        current = {key: expiry for key, expiry in current.items() if expiry > now}
+        _write_private_file(path, json.dumps(current, sort_keys=True))
+        nonces.clear()
+        nonces.update(current)
+    finally:
+        os.close(fd)
+
+
+def _reload_revoked_nonces() -> dict[str, int]:
+    with _REVOKED_NONCES_LOCK:
+        loaded = _read_revoked_nonces()
+        now = int(time.time())
+        loaded = {key: expiry for key, expiry in loaded.items() if expiry > now}
+        if _revoked_nonces_path().exists():
+            _persist_revoked_nonces(loaded)
+        _REVOKED_NONCES.clear()
+        _REVOKED_NONCES.update(loaded)
+        return dict(loaded)
+
+
+def _token_matches(provided: str, expected: str | None = None) -> bool:
+    expected = _ACTIVE_TOKEN if expected is None else expected
+    return bool(expected) and hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _issue_session_cookie(token: str | None = None) -> tuple[str, str, int]:
+    secret = (token or _ACTIVE_TOKEN).encode("utf-8")
+    exp = int(time.time()) + SESSION_TTL_SECONDS
+    nonce = secrets.token_urlsafe(16)
+    message = f"omatokens-session:v1.{exp}.{nonce}"
+    sig = hmac.new(secret, message.encode("ascii"), hashlib.sha256).hexdigest()
+    value = f"v1.{exp}.{nonce}.{sig}"
+    return value, nonce, exp
+
+
+def _verify_session_cookie(value: str, token: str | None = None) -> tuple[bool, str, int]:
+    try:
+        version, exp_s, nonce, sig = value.split(".", 3)
+        exp = int(exp_s)
+        if version != "v1" or exp <= int(time.time()) or not nonce:
+            return False, "", 0
+        expected = hmac.new((token or _ACTIVE_TOKEN).encode("utf-8"), f"omatokens-session:v1.{exp}.{nonce}".encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig.encode("ascii"), expected.encode("ascii")):
+            return False, "", 0
+        with _REVOKED_NONCES_LOCK:
+            now = int(time.time())
+            revoked = _read_revoked_nonces()
+            revoked.update(_REVOKED_NONCES)
+            revoked = {key: expiry for key, expiry in revoked.items() if expiry > now}
+            _REVOKED_NONCES.clear()
+            _REVOKED_NONCES.update(revoked)
+            if nonce in revoked:
+                return False, "", 0
+            if _revoked_nonces_path().exists():
+                _persist_revoked_nonces(_REVOKED_NONCES)
+        return True, nonce, exp
+    except (OSError, RuntimeError, ValueError, UnicodeError, TypeError):
+        return False, "", 0
+
+
+def _revoke_session_nonce(nonce: str, exp: int) -> None:
+    with _REVOKED_NONCES_LOCK:
+        now = int(time.time())
+        current = _read_revoked_nonces()
+        current.update(_REVOKED_NONCES)
+        current = {key: expiry for key, expiry in current.items() if expiry > now}
+        current[nonce] = exp
+        while len(current) > 512:
+            current.pop(next(iter(current)))
+        _persist_revoked_nonces(current)
+        _REVOKED_NONCES.clear()
+        _REVOKED_NONCES.update(current)
+
+
+def _check_login_rate_limit(remote: str) -> int:
+    with _LOGIN_FAIL_LOCK:
+        now = time.monotonic()
+        items = [stamp for stamp in _LOGIN_FAILURES.get(remote, []) if now - stamp < LOGIN_RATE_LIMIT_WINDOW_S]
+        _LOGIN_FAILURES[remote] = items
+        if len(items) >= LOGIN_RATE_LIMIT_MAX:
+            remaining = LOGIN_RATE_LIMIT_WINDOW_S - (now - items[0])
+            return max(1, int(remaining) + (1 if remaining % 1 else 0))
+        return 0
+
+
+def _record_login_failure(remote: str) -> None:
+    with _LOGIN_FAIL_LOCK:
+        now = time.monotonic()
+        _LOGIN_FAILURES[remote] = [x for x in _LOGIN_FAILURES.get(remote, []) if now - x < LOGIN_RATE_LIMIT_WINDOW_S] + [now]
+
+
+def _clear_login_failures(remote: str) -> None:
+    with _LOGIN_FAIL_LOCK:
+        _LOGIN_FAILURES.pop(remote, None)
+
+
+def _allowed_hosts(port: int, host: str = "127.0.0.1") -> set[str]:
+    values = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    try:
+        if __import__("ipaddress").ip_address(host).is_loopback:
+            values.add(f"{host}:{port}")
+    except ValueError:
+        pass
+    if port == 80:
+        values |= {"127.0.0.1", "localhost", "[::1]"}
+    return values
+
+
+def _allowed_origins(port: int) -> set[str]:
+    return {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}
 
 
 def _load_omatokens_module() -> Any:
@@ -73,42 +349,67 @@ _TRANSCRIPT_CACHE_LOCK = threading.Lock()
 _TRANSCRIPT_CACHE: collections.OrderedDict[str, tuple[int, dict[str, Any]]] = collections.OrderedDict()
 _TRANSCRIPT_CACHE_MAX = 1024
 
-BENCHMARK_SOURCE_LABEL = "Curated reference / unverified"
+BENCHMARK_SOURCE_LABEL = "Artificial Analysis Intelligence Index v4 (2026-12)"
 
-# Curated third-party benchmark index (matched in order, case-insensitive substring)
-# Tuple: (pattern, intelligence_index 0-100, coding_index 0-100, benchmark_source)
+# Artificial Analysis v4 Intelligence & Engineering indices (matched in order, case-insensitive substring)
+# Tuple: (pattern, intelligence_index 0-100, coding_index 0-100 [AA Engineering], benchmark_source)
 MODEL_BENCHMARK_INDEX: tuple[tuple[str, int, int, str], ...] = (
-    ("gemini-4-argon", 84, 86, BENCHMARK_SOURCE_LABEL),
-    ("gemini-4-neon", 79, 83, BENCHMARK_SOURCE_LABEL),
-    ("gemini-pro-orchestrator-neon", 79, 83, BENCHMARK_SOURCE_LABEL),
-    ("gemini-4-carbon", 78, 82, BENCHMARK_SOURCE_LABEL),
-    ("gemini-4-hydrogen-tiered-xhigh", 80, 84, BENCHMARK_SOURCE_LABEL),
-    ("gemini-4-hydrogen-tiered-high", 77, 81, BENCHMARK_SOURCE_LABEL),
-    ("gemini-4-hydrogen-high", 76, 80, BENCHMARK_SOURCE_LABEL),
-    ("gemini-4-hydrogen", 73, 77, BENCHMARK_SOURCE_LABEL),
-    ("gemini-3.8-flash", 64, 66, BENCHMARK_SOURCE_LABEL),
-    ("gemini-flash-worker", 64, 66, BENCHMARK_SOURCE_LABEL),
-    ("gemini-2.5-pro", 70, 72, BENCHMARK_SOURCE_LABEL),
-    ("gemini-pro", 70, 72, BENCHMARK_SOURCE_LABEL),
-    ("claude-opus", 82, 85, BENCHMARK_SOURCE_LABEL),
-    ("opus", 82, 85, BENCHMARK_SOURCE_LABEL),
-    ("claude-sonnet", 76, 82, BENCHMARK_SOURCE_LABEL),
-    ("sonnet", 76, 82, BENCHMARK_SOURCE_LABEL),
-    ("claude-haiku", 62, 64, BENCHMARK_SOURCE_LABEL),
-    ("haiku", 62, 64, BENCHMARK_SOURCE_LABEL),
-    ("gpt-6.2", 83, 86, BENCHMARK_SOURCE_LABEL),
-    ("gpt-6.1-sol", 81, 85, BENCHMARK_SOURCE_LABEL),
-    ("gpt-6.1-terra", 71, 74, BENCHMARK_SOURCE_LABEL),
-    ("gpt-6-luna", 75, 78, BENCHMARK_SOURCE_LABEL),
-    ("gpt-6", 78, 81, BENCHMARK_SOURCE_LABEL),
-    ("codex-auto-review", 76, 83, BENCHMARK_SOURCE_LABEL),
-    ("codex", 77, 84, BENCHMARK_SOURCE_LABEL),
-    ("deepseek", 72, 76, BENCHMARK_SOURCE_LABEL),
-    ("nemotron", 68, 71, BENCHMARK_SOURCE_LABEL),
-    ("qwen", 69, 73, BENCHMARK_SOURCE_LABEL),
-    ("gpt-5", 74, 77, BENCHMARK_SOURCE_LABEL),
-    ("o3", 81, 83, BENCHMARK_SOURCE_LABEL),
-    ("o1", 75, 77, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-neon-xhigh", 62, 67, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-neon-high", 60, 65, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-neon-medium", 55, 61, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-neon-low", 44, 52, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-neon", 55, 61, BENCHMARK_SOURCE_LABEL),
+    ("gemini-pro-orchestrator-neon", 55, 61, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-carbon-high", 60, 65, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-carbon-medium", 58, 64, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-carbon-low", 54, 60, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-carbon", 58, 64, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-tiered-xhigh", 54, 60, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-xhigh", 54, 60, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-tiered-high", 51, 57, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-high", 51, 57, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-medium", 41, 49, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen-low", 27, 36, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-hydrogen", 41, 49, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-argon-high", 51, 57, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-argon-medium", 48, 53, BENCHMARK_SOURCE_LABEL),
+    ("gemini-4-argon", 51, 57, BENCHMARK_SOURCE_LABEL),
+    ("gemini-3.8-flash-high", 31, 39, BENCHMARK_SOURCE_LABEL),
+    ("gemini-3.8-flash-tiered", 31, 39, BENCHMARK_SOURCE_LABEL),
+    ("gemini-3.8-flash-medium", 30, 37, BENCHMARK_SOURCE_LABEL),
+    ("gemini-3.8-flash-low", 23, 31, BENCHMARK_SOURCE_LABEL),
+    ("gemini-3.8-flash", 30, 37, BENCHMARK_SOURCE_LABEL),
+    ("gemini-flash-worker", 30, 37, BENCHMARK_SOURCE_LABEL),
+    ("gemini-3.5-flash-lite", 20, 26, BENCHMARK_SOURCE_LABEL),
+    ("gemini-2.5-pro", 30, 38, BENCHMARK_SOURCE_LABEL),
+    ("gemini-pro", 30, 38, BENCHMARK_SOURCE_LABEL),
+    ("claude-fable", 62, 66, BENCHMARK_SOURCE_LABEL),
+    ("claude-opus-5-5", 59, 65, BENCHMARK_SOURCE_LABEL),
+    ("claude-opus", 59, 65, BENCHMARK_SOURCE_LABEL),
+    ("opus", 59, 65, BENCHMARK_SOURCE_LABEL),
+    ("claude-sonnet-5-5", 55, 59, BENCHMARK_SOURCE_LABEL),
+    ("claude-sonnet-4-6", 51, 55, BENCHMARK_SOURCE_LABEL),
+    ("claude-sonnet-4.6", 51, 55, BENCHMARK_SOURCE_LABEL),
+    ("claude-sonnet", 51, 55, BENCHMARK_SOURCE_LABEL),
+    ("sonnet", 51, 55, BENCHMARK_SOURCE_LABEL),
+    ("claude-haiku", 26, 33, BENCHMARK_SOURCE_LABEL),
+    ("haiku", 26, 33, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6.2-astra", 62, 67, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6.2-sol", 57, 61, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6.2", 57, 61, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6.1-sol", 55, 59, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6.1-terra", 51, 55, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6-luna", 28, 33, BENCHMARK_SOURCE_LABEL),
+    ("gpt-6", 48, 52, BENCHMARK_SOURCE_LABEL),
+    ("codex-auto-review", 48, 55, BENCHMARK_SOURCE_LABEL),
+    ("codex", 51, 56, BENCHMARK_SOURCE_LABEL),
+    ("glm-5.3", 32, 38, BENCHMARK_SOURCE_LABEL),
+    ("deepseek", 32, 37, BENCHMARK_SOURCE_LABEL),
+    ("nemotron", 23, 35, BENCHMARK_SOURCE_LABEL),
+    ("qwen", 31, 37, BENCHMARK_SOURCE_LABEL),
+    ("gpt-5", 42, 48, BENCHMARK_SOURCE_LABEL),
+    ("o3", 46, 52, BENCHMARK_SOURCE_LABEL),
+    ("o1", 36, 42, BENCHMARK_SOURCE_LABEL),
 )
 
 
@@ -1007,7 +1308,8 @@ def _value_score(
     else:
         err = max(0.0, min(20.0, float(err_pct or 0.0)))
         q_adj = round(float(intel) * (1.0 - 2.0 * err / 100.0), 1)
-        q_norm = max(0.0, min(100.0, (q_adj - 30.0) / 60.0 * 100.0))
+        # Map Artificial Analysis v4 Intelligence Index (~15..62) onto 0..100
+        q_norm = max(0.0, min(100.0, (q_adj - 15.0) / 47.0 * 100.0))
         # Curated indices and estimated prices are not verified task outcomes.
         conf = "low"
     total = int(round(0.35 * price_score + 0.25 * quota_score + 0.40 * q_norm))
@@ -3034,8 +3336,8 @@ def api_insights(q: dict[str, str]) -> dict[str, Any]:
                 ),
             })
 
-            # 2. Balanced primary coding: Coding >= 77 with best IQ/dollar among reliable models
-            coding_pool = [x for x in worker_pool if x["coding_index"] >= 77]
+            # 2. Balanced primary coding: AA Engineering >= 53 with best IQ/dollar among reliable models
+            coding_pool = [x for x in worker_pool if x["coding_index"] >= 53]
             if coding_pool:
                 best_coder = max(coding_pool, key=lambda x: x["iq_per_dollar"])
                 routing_recs.append({
@@ -3225,6 +3527,13 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+            if urllib.parse.urlparse(self.path).path.startswith("/api/"):
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Vary", "Cookie, Authorization, Origin")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -3242,6 +3551,84 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             {"Cache-Control": "no-store"},
         )
 
+    def _validate_request_origin(self, require_same_origin_post: bool = False) -> bool:
+        port = int(getattr(self.server, "server_port", _ACTIVE_PORT))
+        if self.headers.get("Host", "") not in _allowed_hosts(port, _ACTIVE_HOST):
+            self._send_json({"status": "error", "error": "Forbidden host"}, HTTPStatus.FORBIDDEN)
+            return False
+        origin = self.headers.get("Origin")
+        if origin and origin not in _allowed_origins(port):
+            self._send_json({"status": "error", "error": "Forbidden origin"}, HTTPStatus.FORBIDDEN)
+            return False
+        site = self.headers.get("Sec-Fetch-Site") if require_same_origin_post else None
+        if site and site not in {"same-origin", "none"}:
+            self._send_json({"status": "error", "error": "Cross-site request forbidden"}, HTTPStatus.FORBIDDEN)
+            return False
+        return True
+
+    def _extract_session_cookie(self) -> str:
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+            return cookie[SESSION_COOKIE_NAME].value if SESSION_COOKIE_NAME in cookie else ""
+        except Exception:
+            return ""
+
+    def _extract_bearer_token(self) -> str:
+        auth = self.headers.get("Authorization", "")
+        if auth[:7].lower() == "bearer ":
+            return auth[7:].strip()
+        return self.headers.get("X-Omatokens-Token", "")
+
+    def _is_authenticated(self) -> bool:
+        if _token_matches(self._extract_bearer_token()):
+            return True
+        valid, _, _ = _verify_session_cookie(self._extract_session_cookie())
+        return valid
+
+    def _unauthorized(self) -> None:
+        self._send_bytes(HTTPStatus.UNAUTHORIZED, json.dumps({"status": "error", "error": "Unauthorized", "auth_required": True}).encode(), "application/json; charset=utf-8", {"WWW-Authenticate": 'Bearer realm="omatokens-web"'})
+
+    def do_OPTIONS(self) -> None:
+        self._send_bytes(HTTPStatus.METHOD_NOT_ALLOWED, b'{"status":"error","error":"Method not allowed"}', "application/json; charset=utf-8", {"Allow": "GET, POST"})
+
+    def do_POST(self) -> None:
+        if not self._validate_request_origin(require_same_origin_post=True):
+            return
+        path = urllib.parse.urlparse(self.path).path
+        remote = self.client_address[0]
+        if path == "/api/auth/login":
+            retry = _check_login_rate_limit(remote)
+            if retry:
+                self._send_bytes(HTTPStatus.TOO_MANY_REQUESTS, b'{"status":"error","error":"Rate limited"}', "application/json; charset=utf-8", {"Retry-After": str(retry)})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0 or length > MAX_AUTH_BODY_BYTES:
+                    raise ValueError
+                body = json.loads(self.rfile.read(length) or b"{}")
+                provided = str(body.get("token", ""))
+            except Exception:
+                provided = ""
+            if not _token_matches(provided):
+                _record_login_failure(remote)
+                self._send_json({"status": "error", "error": "Invalid token"}, HTTPStatus.UNAUTHORIZED)
+                return
+            _clear_login_failures(remote)
+            value, _, _ = _issue_session_cookie()
+            self._send_bytes(HTTPStatus.OK, b'{"status":"ok","authenticated":true}', "application/json; charset=utf-8", {"Set-Cookie": f"{SESSION_COOKIE_NAME}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECONDS}"})
+            return
+        if path == "/api/auth/logout":
+            valid, nonce, exp = _verify_session_cookie(self._extract_session_cookie())
+            if valid:
+                _revoke_session_nonce(nonce, exp)
+            self._send_bytes(HTTPStatus.OK, b'{"status":"ok","authenticated":false}', "application/json; charset=utf-8", {"Set-Cookie": f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
+            return
+        if path.startswith("/api/") and not self._is_authenticated():
+            self._unauthorized()
+            return
+        self._send_bytes(HTTPStatus.NOT_FOUND, b'{"status":"error","error":"Not found"}', "application/json; charset=utf-8")
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -3249,6 +3636,14 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in qs.items() if v}
 
         try:
+            if not self._validate_request_origin():
+                return
+            if path == "/api/auth/status":
+                self._send_json({"status": "ok", "authenticated": self._is_authenticated()})
+                return
+            if path.startswith("/api/") and not self._is_authenticated():
+                self._unauthorized()
+                return
             if path == "/favicon.ico":
                 self.send_response(HTTPStatus.NO_CONTENT)
                 self.send_header("Content-Length", "0")
@@ -3365,16 +3760,61 @@ def _is_pid_alive(pid: int) -> bool:
         return True
 
 
-def _is_server_healthy(host: str, port: int) -> bool:
+def _is_server_healthy(host: str, port: int, token: str | None = None, expected_pid: int | None = None) -> bool:
     url = f"http://{host}:{port}/api/health"
     try:
-        with urllib.request.urlopen(url, timeout=1.0) as resp:
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token or _ACTIVE_TOKEN}"})
+        with urllib.request.urlopen(req, timeout=1.0) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))
-                return data.get("status") == "ok"
+                if data.get("status") != "ok":
+                    return False
+                pid = int(data.get("pid") or 0)
+                if expected_pid is not None and pid != expected_pid:
+                    return False
+                return _pid_owned_by_current_user(pid)
     except Exception:
         pass
     return False
+
+
+def _pid_owned_by_current_user(pid: int) -> bool:
+    try:
+        return (Path("/proc") / str(pid)).stat().st_uid == os.getuid()
+    except (OSError, ValueError):
+        return False
+
+
+def _is_omatokens_web_process(pid: int) -> bool:
+    if pid <= 0 or not _pid_owned_by_current_user(pid):
+        return False
+    try:
+        info = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"omatokens-web" in info
+
+
+def _signal_web_server_reload(pid: int) -> bool:
+    """Signal only a live, same-user omatokens-web process from our PID file."""
+    if pid <= 0 or not _is_pid_alive(pid) or not _is_omatokens_web_process(pid):
+        return False
+    pidfd = None
+    try:
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            pidfd = os.pidfd_open(pid, 0)
+            # Recheck after acquiring a stable reference to avoid signaling a reused PID.
+            if not _is_omatokens_web_process(pid):
+                return False
+            signal.pidfd_send_signal(pidfd, signal.SIGHUP)
+        else:
+            os.kill(pid, signal.SIGHUP)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
 
 
 def _read_pid_file() -> tuple[int, int]:
@@ -3391,12 +3831,16 @@ def _read_pid_file() -> tuple[int, int]:
 
 
 def _write_pid_file(pid: int, port: int) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    PID_PATH.write_text(json.dumps({"pid": pid, "port": port}), encoding="utf-8")
+    _write_private_file(PID_PATH, json.dumps({"pid": pid, "port": port}))
 
 
 def _cleanup_pid_file() -> None:
     try:
+        if PID_PATH.is_symlink():
+            return
+        info = PID_PATH.stat()
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            return
         pid, _ = _read_pid_file()
         if pid == os.getpid() and PID_PATH.exists():
             PID_PATH.unlink()
@@ -3409,25 +3853,69 @@ def _handle_signal(_signum: int, _frame: Any) -> None:
         threading.Thread(target=_SERVER_REF.shutdown, daemon=True).start()
 
 
+def _handle_token_reload(_signum: int, _frame: Any) -> None:
+    global _ACTIVE_TOKEN
+    try:
+        _ACTIVE_TOKEN = _read_existing_token(TOKEN_PATH)
+    except (OSError, RuntimeError, ValueError):
+        return
+
+
 def main(argv: list[str] | None = None) -> int:
-    global _SERVER_REF, _ACTIVE_PORT, _ACTIVE_WEB_DIR
+    global _SERVER_REF, _ACTIVE_PORT, _ACTIVE_WEB_DIR, _ACTIVE_HOST, _ACTIVE_TOKEN, TOKEN_PATH
 
     parser = argparse.ArgumentParser(description="omatokens-web: Token Meter Premium Analytics server")
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind host (default: {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
     parser.add_argument("--web-dir", default=str(DEFAULT_WEB_DIR), help="Static web root directory")
+    parser.add_argument("--token-file", help="Use alternate owner token file")
+    parser.add_argument("--print-token", action="store_true", help="Print owner token")
+    parser.add_argument("--rotate-token", action="store_true", help="Rotate owner token")
+    parser.add_argument("--open", action="store_true", help="Start dashboard if needed and open it")
     args = parser.parse_args(argv)
 
     _ACTIVE_PORT = args.port
+    _ACTIVE_HOST = args.host
     _ACTIVE_WEB_DIR = Path(args.web_dir)
+    if args.token_file:
+        TOKEN_PATH = Path(args.token_file).expanduser()
+    _ensure_private_dir(DATA_DIR)
+    _ACTIVE_TOKEN = _load_or_create_token(TOKEN_PATH, rotate=args.rotate_token)
+    _reload_revoked_nonces()
+    if args.rotate_token:
+        pid, _ = _read_pid_file()
+        if pid and pid != os.getpid():
+            _signal_web_server_reload(pid)
+    if args.print_token:
+        print(_ACTIVE_TOKEN)
+        return 0
+    if args.rotate_token and not args.open:
+        print("omatokens-web: owner token rotated")
+        return 0
+    if args.open:
+        if not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN):
+            command = [sys.executable, str(SCRIPT_PATH), "--host", args.host, "--port", str(args.port)]
+            if args.token_file:
+                command.extend(["--token-file", str(TOKEN_PATH)])
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN):
+                time.sleep(0.1)
+        if not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN):
+            return 1
+        subprocess.Popen(["xdg-open", f"http://{args.host}:{args.port}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(DATA_DIR)
+    if LOCK_PATH.is_symlink():
+        raise RuntimeError("Refusing symlink lock file")
     with LOCK_PATH.open("w", encoding="utf-8") as lock_fh:
+        os.chmod(LOCK_PATH, 0o600)
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         existing_pid, existing_port = _read_pid_file()
         if existing_pid and _is_pid_alive(existing_pid):
             check_port = existing_port or args.port
-            if _is_server_healthy(args.host, check_port):
+            if _is_server_healthy(args.host, check_port, _ACTIVE_TOKEN):
                 print(f"omatokens-web: already running (pid={existing_pid}, url=http://{args.host}:{check_port})")
                 return 0
 
@@ -3436,6 +3924,7 @@ def main(argv: list[str] | None = None) -> int:
             ThreadingHTTPServer.block_on_close = False
             ThreadingHTTPServer.daemon_threads = True
             server = ThreadingHTTPServer((args.host, args.port), AnalyticsHandler)
+            server.auth_token = _ACTIVE_TOKEN
         except OSError as exc:
             if _is_server_healthy(args.host, args.port):
                 print(f"omatokens-web: already healthy at http://{args.host}:{args.port}")
@@ -3448,6 +3937,8 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _handle_token_reload)
 
     print(f"omatokens-web: serving http://{args.host}:{args.port} (web={_ACTIVE_WEB_DIR})", flush=True)
     try:

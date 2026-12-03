@@ -110,8 +110,7 @@ Panel {
   }
 
   // ---- Quota awareness (in-memory only) ----
-  property real lastCollectionTs: 0          // epoch seconds, from /api/overview
-  property var etaMap: ({})                  // quotaKey -> eta_label
+  property real lastCollectionTs: 0          // epoch seconds, from omatokens now --json
   property bool privacyMode: false
   property string economyFeedback: ""
   property var notifiedKeys: ({})
@@ -173,22 +172,7 @@ Panel {
 
   function quotaEta(q) {
     if (!q) return ""
-    var e = q.eta_label ? String(q.eta_label) : ""
-    if (e === "" && etaMap && etaMap[quotaKey(q)]) e = String(etaMap[quotaKey(q)])
-    return e
-  }
-
-  function applyOverview(text) {
-    var d = parseJsonObject(text)
-    if (!d || d.status !== "ok") return
-    var ts = Number(d.last_collection_ts)
-    if (isFinite(ts) && ts > 0) lastCollectionTs = ts
-    var m = {}
-    var list = Array.isArray(d.quotas) ? d.quotas : []
-    for (var i = 0; i < list.length; i++) {
-      if (list[i] && list[i].eta_label) m[quotaKey(list[i])] = String(list[i].eta_label)
-    }
-    etaMap = m
+    return q.eta_label ? String(q.eta_label) : ""
   }
 
   function checkQuotaAlerts() {
@@ -636,7 +620,6 @@ Panel {
     if (nowProc.running) return
     nowStartEpoch = configWriteEpoch
     nowProc.running = true
-    if (!overviewProc.running) overviewProc.running = true
   }
 
   function forceSyncNow() {
@@ -815,15 +798,6 @@ Panel {
   }
 
   Process {
-    id: overviewProc
-    command: ["curl", "-sf", "--max-time", "4", "http://127.0.0.1:8765/api/overview"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyOverview(text)
-    }
-  }
-
-  Process {
     id: notifyProc
     onExited: function() { Qt.callLater(root.runNotify) }
   }
@@ -901,15 +875,7 @@ Panel {
 
   Process {
     id: analyticsProc
-    command: [
-      "/bin/sh", "-c",
-      "if ! curl -sf --max-time 1 http://127.0.0.1:8765/api/health >/dev/null 2>&1; then " +
-      "nohup /usr/bin/python3 \"$1\" </dev/null >/dev/null 2>&1 & " +
-      "i=0; while [ $i -lt 30 ]; do curl -sf --max-time 1 http://127.0.0.1:8765/api/health >/dev/null 2>&1 && break; sleep 0.1; i=$((i+1)); done; " +
-      "fi; " +
-      "xdg-open http://127.0.0.1:8765 </dev/null >/dev/null 2>&1 &",
-      "sh", root.webCli
-    ]
+    command: ["/usr/bin/python3", root.webCli, "--open"]
     onExited: function(code) {
       if (code !== 0) console.warn("token-meter: analyticsProc exited with code", code)
     }

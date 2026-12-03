@@ -73,11 +73,24 @@
           <span class="countdown-badge" id="refreshCountdown">30s</span>
         </div>
         <div class="meta-updated" id="lastUpdated">Updated: —</div>
+        <button class="auth-logout" id="logoutBtn" type="button" hidden>Lock Dashboard</button>
       </div>
     </aside>
 
     <!-- Main Content -->
     <div class="main-wrap">
+      <section class="auth-gate" id="authGate" hidden>
+        <div class="auth-card">
+          <h1>Owner Authentication Required</h1>
+          <p>Unlock this dashboard with your local token. Run <code>omatokens-web --print-token</code> or read <code>~/.local/share/omarchy-tokens/web.token</code>.</p>
+          <form class="auth-form" id="authForm">
+            <label for="authTokenInput">Access token</label>
+            <input id="authTokenInput" type="password" autocomplete="current-password" required />
+            <button class="btn-primary" type="submit">Unlock</button>
+          </form>
+          <p class="auth-error" id="authError" role="alert" hidden></p>
+        </div>
+      </section>
       <!-- Sticky Topbar -->
       <header class="topbar">
         <div class="topbar-left">

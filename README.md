@@ -62,6 +62,8 @@ Persistent multi-account and multi-provider AI token counter, quota monitor, and
 
 The analytics web server runs as a systemd user service (`omarchy-tokens-web.service`) and serves a responsive, privacy-aware dashboard:
 
+The dashboard is owner-only. Its random access token is stored in `~/.local/share/omarchy-tokens/web.token` (directory mode `0700`, token mode `0600`). Run `omatokens-web --print-token` to retrieve it for the unlock screen, `omatokens-web --rotate-token` to revoke existing sessions, or `omatokens-web --open` to start the local service and open the dashboard. API clients must send `Authorization: Bearer <token>`; browser sessions use an HttpOnly cookie.
+
 - **Timeline Explorer**: Filter by Day, Week, Month, Year, or Custom date ranges. Drill into specific hourly buckets with per-model and per-account breakdowns.
 - **Model Efficiency & Pareto Frontier**: Computes empirical Value Score v3:
   $$\text{Value Score} = 35\% \times \text{Price Score} + 25\% \times \text{Quota Score} + 40\% \times \text{Quality Score}$$

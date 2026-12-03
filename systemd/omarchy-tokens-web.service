@@ -3,7 +3,8 @@ Description=Omarchy token meter analytics web dashboard
 After=omarchy-tokens.service
 
 [Service]
-ExecStart=/usr/bin/python3 %h/.local/bin/omatokens-web
+UMask=0077
+ExecStart=/usr/bin/python3 %h/.local/bin/omatokens-web --host 127.0.0.1 --port 8765
 Restart=on-failure
 RestartSec=3
 

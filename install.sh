@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user" "$HOME/.config/omarchy/plugins"
+mkdir -p "$HOME/.local/share/omarchy-tokens"
+chmod 700 "$HOME/.local/share/omarchy-tokens"
 
 link_plugin() {
   local target="$1"
@@ -35,4 +37,5 @@ systemctl --user restart omarchy-tokens.service omarchy-tokens-web.service
 
 echo "Installed omarchy-token-meter from $ROOT"
 echo "Web dashboard running at: http://127.0.0.1:8765"
+echo "Owner token: run 'omatokens-web --print-token' to unlock the dashboard."
 echo "Run 'omarchy restart shell' if the bar widget needs a reload."

@@ -1,6 +1,11 @@
 /* Bilingual layer (EN/PT-BR). Source UI is English; Portuguese legacy strings are mapped back to English.
    Works by translating DOM text/attributes in either direction, so it needs no per-render hooks. */
 const PAIRS = [
+  ["Owner Authentication Required", "Autenticação do proprietário necessária"],
+  ["Unlock this dashboard with your local token. Run", "Desbloqueie este painel com seu token local. Execute"],
+  ["Access token", "Token de acesso"], ["Unlock", "Desbloquear"], ["Lock Dashboard", "Bloquear painel"],
+  ["Invalid token", "Token inválido"], ["Authentication failed", "Falha na autenticação"],
+  ["Unable to reach the local dashboard service.", "Não foi possível acessar o serviço local do painel."],
   ["Show data table", "Mostrar tabela de dados"], ["Hide data table", "Ocultar tabela de dados"],
   ["Current period is still in progress; totals may be partial.", "O período atual ainda está em andamento; os totais podem ser parciais."],
   ["API-Equivalent Valuation vs. Included Subscriptions:", "Valor equivalente de API e assinaturas incluídas:"],

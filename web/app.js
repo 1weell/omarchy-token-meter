@@ -24,6 +24,8 @@ const PALETTE = [
 ];
 
 const state = {
+  authenticated: false,
+  authEpoch: 0,
   view: "overview",
   period: "month",
   provider: "",
@@ -35,6 +37,7 @@ const state = {
   currency: "BRL",
   usdBrl: 5.95,
   filtersMeta: null,
+  filters: null,
   health: null,
   cache: {},
   autoRefresh: true,
@@ -75,6 +78,11 @@ const state = {
 
 // ── DOM References ──────────────────────────────────────────────────────────
 const el = {
+  authGate: document.getElementById("authGate"),
+  authForm: document.getElementById("authForm"),
+  authTokenInput: document.getElementById("authTokenInput"),
+  authError: document.getElementById("authError"),
+  logoutBtn: document.getElementById("logoutBtn"),
   sidebar: document.getElementById("sidebar"),
   openSidebarBtn: document.getElementById("openSidebarBtn"),
   closeSidebarBtn: document.getElementById("closeSidebarBtn"),
@@ -300,11 +308,68 @@ function saveFavorites(list) {
 }
 
 async function fetchJSON(path) {
-  const res = await fetch(path, { cache: "no-store" });
+  const res = await fetch(path, { cache: "no-store", credentials: "same-origin" });
+  if (res.status === 401) {
+    setLockedState();
+    const err = new Error("Authentication required");
+    err.authRequired = true;
+    throw err;
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status} on ${path.split("?")[0]}`);
   const data = await res.json();
   if (data.status === "error") throw new Error(data.error || path);
   return data;
+}
+
+function setLockedState() {
+  state.authEpoch++;
+  state.authenticated = false;
+  state.provider = "";
+  state.account = "";
+  state.model = "";
+  state.filtersMeta = null;
+  state.filters = null;
+  state.health = null;
+  state.cache = {};
+  state.revealed.clear();
+  for (const select of [el.providerFilter, el.accountFilter, el.modelFilter]) {
+    select.replaceChildren(new Option(select.getAttribute("aria-label") || "", ""));
+    select.value = "";
+  }
+  el.contentRoot.replaceChildren();
+  closeDrawer();
+  el.drawerEyebrow.textContent = "";
+  el.drawerTitle.textContent = "";
+  el.drawerBody.replaceChildren();
+  el.tooltip.replaceChildren();
+  el.tooltip.hidden = true;
+  el.authTokenInput.value = "";
+  el.authGate.hidden = false;
+  el.contentRoot.hidden = true;
+  el.logoutBtn.hidden = true;
+  el.authError.hidden = true;
+}
+
+function setUnlockedState() {
+  state.authenticated = true;
+  el.authGate.hidden = true;
+  el.contentRoot.hidden = false;
+  el.logoutBtn.hidden = false;
+  el.authTokenInput.value = "";
+  el.authError.hidden = true;
+}
+
+async function initAuth() {
+  try {
+    const res = await fetch("/api/auth/status", { cache: "no-store", credentials: "same-origin" });
+    const status = await res.json();
+    if (status.authenticated) setUnlockedState();
+    else setLockedState();
+  } catch {
+    setLockedState();
+    el.authError.textContent = "Unable to reach the local dashboard service.";
+    el.authError.hidden = false;
+  }
 }
 
 function showError(msg) {
@@ -2478,11 +2543,13 @@ function renderInsights(data) {
 
 // ── Data Loading & Orchestration ────────────────────────────────────────────
 async function loadHealthAndFilters() {
+  const authEpoch = state.authEpoch;
   try {
     const [health, filters] = await Promise.all([
       fetchJSON("/api/health"),
       fetchJSON("/api/filters"),
     ]);
+    if (!state.authenticated || authEpoch !== state.authEpoch) return;
     state.health = health;
     state.filtersMeta = filters;
     if (filters.usd_brl) state.usdBrl = Number(filters.usd_brl);
@@ -2500,6 +2567,8 @@ async function loadHealthAndFilters() {
     state.filters = filters;
     populateFilterDropdowns(filters);
   } catch (err) {
+    if (!state.authenticated || authEpoch !== state.authEpoch) return;
+    if (err.authRequired) return;
     el.healthDot.className = "dot dot-err";
     el.healthText.textContent = "API Offline";
     showError(`Unable to reach omatokens-web API: ${err.message}`);
@@ -2539,6 +2608,8 @@ function populateFilterDropdowns(filters) {
 let _loadSeq = 0;
 async function loadActiveView() {
   const seq = ++_loadSeq;
+  const authEpoch = state.authEpoch;
+  const isCurrentAuth = () => state.authenticated && authEpoch === state.authEpoch;
   const q = buildQuery();
   const endpoints = {
     overview: `/api/overview?${q}`,
@@ -2558,21 +2629,25 @@ async function loadActiveView() {
       fetchJSON(endpoints[state.view]),
       needsQuotaComparison ? fetchJSON(quotaAdvisorUrl).catch(() => null) : null,
     ]);
+    if (!isCurrentAuth()) return;
     if (needsQuotaComparison) data.quotaComparison = quotaComparison;
     if (seq !== _loadSeq) return;
     let heatmapError;
     if (state.view === "overview") {
       try { data._insights = (await fetchJSON(`/api/insights?${q}`)).insights || []; } catch (_) { data._insights = []; }
+      if (!isCurrentAuth()) return;
     } else if (state.view === "timeline") {
       try { data._weekly = await fetchJSON(`/api/weekly_compare?${buildQuery()}`); } catch (_) { data._weekly = null; }
+      if (!isCurrentAuth()) return;
       if (state.heatmapMetric !== "tokens") {
         try {
           const hmRes = await fetchJSON(`/api/heatmap?${buildQuery({ metric: state.heatmapMetric })}`);
           data.heatmap = hmRes.heatmap || hmRes;
         } catch (err) { heatmapError = err; }
+        if (!isCurrentAuth()) return;
       }
     }
-    if (seq !== _loadSeq) return;
+    if (!isCurrentAuth() || seq !== _loadSeq) return;
     state.cache[state.view] = data;
     if (data.usd_brl) state.usdBrl = Number(data.usd_brl);
     el.viewTitle.textContent = VIEW_TITLES[state.view] || "Analytics";
@@ -2587,7 +2662,7 @@ async function loadActiveView() {
     renderCurrentView(data);
     if (heatmapError) showError(`Failed to load heatmap: ${heatmapError.message}`);
   } catch (err) {
-    if (seq !== _loadSeq) return;
+    if (!isCurrentAuth() || seq !== _loadSeq) return;
     delete state.cache[state.view];
     el.viewTitle.textContent = VIEW_TITLES[state.view];
     el.viewRange.textContent = "";
@@ -3147,6 +3222,29 @@ function resetCountdown() {
 
 // ── Event Wiring ────────────────────────────────────────────────────────────
 function init() {
+  el.authForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    el.authError.hidden = true;
+    try {
+      const response = await fetch("/api/auth/login", {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: el.authTokenInput.value }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.authenticated) throw new Error(result.error || "Invalid token");
+      setUnlockedState();
+      await loadHealthAndFilters();
+      await loadActiveView();
+    } catch (error) {
+      el.authError.textContent = error.message || "Authentication failed";
+      el.authError.hidden = false;
+    }
+  });
+  el.logoutBtn.addEventListener("click", async () => {
+    try { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", cache: "no-store" }); }
+    finally { setLockedState(); }
+  });
   loadFiltersFromUrl();
   syncViewControls();
   el.navItems.forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
@@ -3358,6 +3456,7 @@ function init() {
     img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(clone));
   });
   el.exportCsvTop.addEventListener("click", () => {
+    if (!state.authenticated) return;
     window.location.href = `/api/export.csv?${buildQuery({ anonymize: state.privacy ? "1" : "" })}`;
   });
 
@@ -3393,7 +3492,7 @@ function init() {
 
   // 1s ticker for 30s auto-refresh
   setInterval(() => {
-    if (!state.autoRefresh) return;
+    if (!state.authenticated || !state.autoRefresh) return;
     state.countdown -= 1;
     if (state.countdown <= 0) {
       resetCountdown();
@@ -3408,7 +3507,9 @@ function init() {
     }
   }, 1000);
 
-  loadHealthAndFilters().catch(() => {}).then(() => loadActiveView());
+  initAuth().then(() => {
+    if (state.authenticated) return loadHealthAndFilters().then(loadActiveView);
+  });
 }
 
 init();
