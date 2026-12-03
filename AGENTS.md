@@ -1,18 +1,20 @@
 # AGENTS.md — Handoff Context for `omarchy-token-meter`
 
 ## Purpose
-Persistent multi-account and multi-provider AI token meter for Omarchy (`local.token-meter`), modeled after `io.github.kevzakaria.energy-meter`.
+Persistent multi-account and multi-provider AI token meter for Omarchy (`io.github.1weell.token-meter`, with legacy `local.token-meter` alias), modeled after `io.github.kevzakaria.energy-meter`.
 
 ## Architecture & Symlinks
-- Source repo: `~/Projects/omarchy-token-meter/` (or current checkout directory)
-- `install.sh` symlinks:
-  - `~/.local/bin/omatokens` -> `bin/omatokens`
-  - `~/.config/omarchy/plugins/local.token-meter` -> `plugin/`
-  - `~/.config/systemd/user/omarchy-tokens.service` <- copied from `systemd/omarchy-tokens.service`
-- Bar registration: `~/.config/omarchy/shell.json` (`bar.layout.right` has `{"id": "local.token-meter"}`).
-- Runtime state:
-  - SQLite DB: `~/.local/share/omarchy-tokens/tokens.db` (WAL mode)
-  - Lock file: `~/.local/share/omarchy-tokens/sync.lock` (`fcntl.flock` guarded transactions)
+- Source repo: `~/Projects/omarchy-token-meter/` (root layout with `manifest.json`, `Panel.qml`, `Bucket.qml`, `Sparkline.qml`)
+- `install.sh` symlinks & units:
+  - `~/.local/bin/{omatokens,omatokens-accounts,omatokens-web,omatokens-task}` -> `bin/*`
+  - `~/.config/omarchy/plugins/io.github.1weell.token-meter` and `~/.config/omarchy/plugins/local.token-meter` -> repo root `.` (refuses to delete real directories)
+  - `~/.config/systemd/user/omarchy-tokens.service` and `omarchy-tokens-web.service` <- copied from `systemd/`
+- Bar registration: `~/.config/omarchy/shell.json` (`bar.layout.right` has `{"id": "local.token-meter"}` or `io.github.1weell.token-meter`).
+- Runtime state (`~/.local/share/omarchy-tokens/`, mode `0700`):
+  - SQLite DB: `tokens.db` (WAL mode)
+  - Sync lock: `sync.lock` (`fcntl.flock` guarded transactions)
+  - Web auth & control (`0600`, symlink-safe): `web.token`, `web.token.lock`, `web.token.revoked.json`, `web.pid`, `web.lock`
+  - Task observations: `task-observations.jsonl`
   - Config: `~/.config/omarchy-tokens/config.json`
 
 ## Database Schema & Key Tables
@@ -25,9 +27,16 @@ Persistent multi-account and multi-provider AI token meter for Omarchy (`local.t
    - Prevents quota overwrites when switching accounts, allowing multiple accounts (e.g. primary and secondary) to display simultaneously in `omatokens quota` and widget UI.
 3. **`meta_kv (k, v)`**:
    - Key-value store for internal flags (e.g. `backfilled_v2`) and cached live currency exchange rates (`usd_brl_rate` and `usd_brl_fetched_ms`).
-4. **`quota_snapshots` & `daily_totals`**:
+4. **`quota_snapshots`, `daily_totals` & `samples`**:
    - `quota_snapshots`: Timestamped quota records segmented across resets (triggered by drop in `percent` or change in `resets_at`) to calculate true tokens burned per 1%.
    - `daily_totals`: Aggregated tokens per `(date, provider, account, model)` with split input, output, cache-read, and cache-creation counts.
+   - `samples`: Hourly token samples indexed on `(provider, account, ts)` and `(provider, account, date, model)`.
+
+## Web Dashboard Security (`bin/omatokens-web`)
+- Loopback server (`127.0.0.1:8765`) requires `Authorization: Bearer <token>` or signed `HttpOnly; SameSite=Strict` session cookies (`omatokens_session`) on all `/api/*` data & export routes.
+- Token lifecycle (`--print-token`, `--rotate-token`, `--open`): `flock`-serialized creation in `web.token` (`0700`/`0600`), symlink refusal, and PID UID/cmdline checks before sending `SIGHUP`.
+- Session revocation (`web.token.revoked.json`) persists across restarts with expiry pruning; login attempts are rate-limited; strict `Host` / `Origin` / `Sec-Fetch-Site` checks and CSP/`no-store` headers apply.
+- Frontend lock state (`web/app.js`, `web/styles.css`): clears account/filter state and bumps `state.authEpoch` to discard late in-flight fetches; `[hidden] { display: none !important }` hides locked/dashboard sections cleanly.
 
 ## Key Data Sources & Known Quirks
 1. **AGY vs `io.github.gokivego.antigravity-usage`**:
@@ -53,11 +62,12 @@ Persistent multi-account and multi-provider AI token meter for Omarchy (`local.t
 - Quotas are grouped by `(provider, account)` with `ACTIVE` badges on live accounts and a collapsible `+N idle` expander for 0.0% limits.
 - The cost pill in `Panel.qml` lives on a dedicated interactive line (`heroCostBox`) below the token count, preventing large BRL numbers (e.g. `~R$12450.00`) from truncating.
 - `Sparkline.qml` aligns `t0 = first` for multi-day ranges, displays `Peak <val>` readout and baseline micro-labels, and supports crosshair hover readouts.
+- Never use `curl` or `/bin/sh -c` in QML (`Panel.qml` invokes `root.webCli, "--open"` and local CLI directly).
 - Restart/verify shell after QML edits:
   ```bash
   omarchy restart shell
-  omarchy-shell local.token-meter open
-  omarchy-shell local.token-meter close
+  omarchy-shell io.github.1weell.token-meter open
+  omarchy-shell io.github.1weell.token-meter close
   journalctl --user --no-pager -n 20 | grep -i "token-meter"
   ```
 
@@ -66,12 +76,12 @@ When using an Antigravity agent swarm to maintain or evolve this repository, fol
 
 | Role | Model | Purpose & Responsibilities |
 |---|---|---|
-| `cataloguer` | `gemini-3.8-flash-medium` | Economical exploration, file & function mapping, read-only SQLite/journalctl inspections, maintaining `README.md` and `AGENTS.md`. |
+| `cataloguer` | `gemini-4-hydrogen-medium` | Economical exploration, file & function mapping, read-only SQLite/journalctl inspections, maintaining `README.md` and `AGENTS.md`. |
 | `supervisor` | `gemini-4-hydrogen-medium` | Quality guardian, reviewing action plans, coordinating handoffs, running non-destructive validations (`omatokens`, SQLite integrity, `omarchy-shell`). |
 | `bug-hunter` | `gemini-4-hydrogen-medium` | Forensic bug investigation, finding edge cases, race conditions, parser quirks (UTC/local timezone, JWT, keyring), and QML binding traps. |
 | `critical-reviewer` | `gemini-4-hydrogen-medium` | Strict diff auditing, validating schema preservation, contract compatibility (`--json`), and Omarchy QML compliance before merges. |
 | `backend-dev` | `gemini-4-neon-medium` | Python implementation in `bin/omatokens`, SQLite migrations, transactional locking (`flock`), and `systemd` integration. |
-| `ux-dev` | `gemini-4-neon-medium` | Quickshell QML evolution in `plugin/Panel.qml`, `Bucket.qml`, and `Sparkline.qml`, maintaining layout balance and animations. |
+| `ux-dev` | `gemini-4-neon-medium` | Quickshell QML evolution in `Panel.qml`, `Bucket.qml`, and `Sparkline.qml`, maintaining layout balance and animations. |
 
 ## Codex / ChatGPT Team Recipe
 

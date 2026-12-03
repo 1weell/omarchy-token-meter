@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Platform: Omarchy / Linux](https://img.shields.io/badge/Platform-Omarchy%20%2F%20Linux-green.svg)](https://github.com/omarchy)
-[![Tests: 23 passing](https://img.shields.io/badge/Tests-23%20passing-brightgreen.svg)](tests/)
+[![Tests: 42 passing](https://img.shields.io/badge/Tests-42%20passing-brightgreen.svg)](tests/)
 
 Persistent multi-account and multi-provider AI token counter, quota monitor, and analytics dashboard for Omarchy Linux (Hyprland / Quickshell), modeled after `io.github.kevzakaria.energy-meter`.
 
@@ -40,7 +40,7 @@ Persistent multi-account and multi-provider AI token counter, quota monitor, and
   - **OpenAI / Codex (`codex`)**: Decodes active account identity from `~/.codex/auth.json` JWT and session event streams.
   - **OpenRouter (`openrouter`)**: Tracks token consumption alongside live prepaid balance (`remaining`, `spent`, `funded`).
   - **Claude Code (`claude`)** and any JSON provider adhering to the Omarchy agent usage schema (`~/.local/state/omarchy/agents/usage/*.json`).
-- **Bar Widget (`local.token-meter`)**:
+- **Bar Widget (`io.github.1weell.token-meter` / `local.token-meter`)**:
   - Live token total right on the bar with selectable scopes (`Today`, `Month`, `All-time`, or `Quota %`).
   - Flyout panel with custom **Canvas Sparkline**, hover crosshairs, peak readouts, rate badge (`+XX.XM/15m`), and period selectors (Day, Week, Month, Year, Custom).
   - Quota breakdown with `ACTIVE` badges, countdown timer to reset, burn-rate metrics (tokens burned per 1%), and expandable `+N idle` groups.
@@ -62,7 +62,7 @@ Persistent multi-account and multi-provider AI token counter, quota monitor, and
 
 The analytics web server runs as a systemd user service (`omarchy-tokens-web.service`) and serves a responsive, privacy-aware dashboard:
 
-The dashboard is owner-only. Its random access token is stored in `~/.local/share/omarchy-tokens/web.token` (directory mode `0700`, token mode `0600`). Run `omatokens-web --print-token` to retrieve it for the unlock screen, `omatokens-web --rotate-token` to revoke existing sessions, or `omatokens-web --open` to start the local service and open the dashboard. API clients must send `Authorization: Bearer <token>`; browser sessions use an HttpOnly cookie.
+The dashboard is owner-only and bound to `127.0.0.1:8765`. Its random access token is stored in `~/.local/share/omarchy-tokens/web.token` (directory mode `0700`, token mode `0600`, symlink-checked). Run `omatokens-web --print-token` to retrieve it for the unlock screen, `omatokens-web --rotate-token` to invalidate active cookies and reload the service, or `omatokens-web --open` to start the local service and launch the browser pre-authenticated. API clients must send `Authorization: Bearer <token>`; browser sessions use a signed `HttpOnly; SameSite=Strict` cookie (`omatokens_session`) with persisted logout revocation (`web.token.revoked.json`), rate-limited login, and strict `Host` / `Origin` / `Sec-Fetch-Site` validation.
 
 - **Timeline Explorer**: Filter by Day, Week, Month, Year, or Custom date ranges. Drill into specific hourly buckets with per-model and per-account breakdowns.
 - **Model Efficiency & Pareto Frontier**: Computes empirical Value Score v3:
@@ -143,11 +143,15 @@ omarchy-token-meter/
 │   ├── index.html                 # Single-page application markup
 │   ├── styles.css                 # Clean CSS variables & dark/light palette
 │   ├── app.js                     # Reactive dashboard frontend & data visualizations
-│   └── i18n.js                    # Bilingual translation engine (EN / PT-BR)
+│   ├── i18n.js                    # Bilingual translation engine (EN / PT-BR)
+│   └── refresh.mjs                # Auto-refresh focus pause rules
 ├── tests/                         # Automated unit test suite
 │   ├── test_account_switch.py     # Safe credential saving and provider switching tests
 │   ├── test_export_privacy.py     # Privacy masking, forecasting and CSV export tests
-│   └── test_token_split.py        # Token backfill and ledger integrity tests
+│   ├── test_frontend_refresh.py   # Auto-refresh focus pause regression tests
+│   ├── test_robustness.py         # Pricing/benchmark lookup, MIME, index & keyring timeout tests
+│   ├── test_token_split.py        # Token backfill and ledger integrity tests
+│   └── test_web_auth.py           # Token permissions, session revocation, PID & lock-DOM auth tests
 ├── docs/screenshots/              # High-resolution documentation screenshots
 ├── install.sh                     # Symlinks binaries, installs plugin & enables services
 ├── uninstall.sh                   # Clean uninstaller (preserves historical token DB)
@@ -196,8 +200,13 @@ omarchy-token-meter/
    systemctl --user status omarchy-tokens-web.service
    ```
 
-5. Open the Web Dashboard in your browser:
-   [http://127.0.0.1:8765](http://127.0.0.1:8765)
+5. Open the authenticated Web Dashboard:
+
+   ```bash
+   omatokens-web --open
+   # or visit http://127.0.0.1:8765 and unlock with:
+   omatokens-web --print-token
+   ```
 
 ---
 
@@ -209,7 +218,7 @@ Run the test suite using Python's built-in `unittest` runner:
 python3 -m unittest discover -s tests -v
 ```
 
-All 23 tests should pass without external network calls or database side-effects.
+All 42 tests should pass without external network calls or database side-effects.
 
 ---
 
