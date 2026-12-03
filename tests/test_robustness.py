@@ -92,6 +92,92 @@ class RobustnessTests(unittest.TestCase):
         self.assertLess(luna_rates[0], terra_rates[0])
         self.assertLess(mini_rates[0], gpt5_rates[0])
 
+    def test_agy_cli_usage_fallback_and_account_isolation(self):
+        payload = {
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.4649,
+                                    "reset_time": "2026-12-08T08:43:54Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.5555,
+                                    "reset_time": "2026-12-03T13:48:17Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                            ],
+                        },
+                    ]
+                },
+            }
+        }
+        parsed = core._parse_agy_usage_limits(payload)
+        self.assertEqual(
+            [item["label"] for item in parsed],
+            ["Gemini weekly", "Gemini 5-hour", "Claude + GPT weekly"],
+        )
+        self.assertAlmostEqual(parsed[0]["percent"], 0.5351, places=4)
+        self.assertEqual(parsed[0]["resetsAt"], "2026-12-08T08:43:54Z")
+        self.assertEqual(parsed[2]["resetsAt"], "")
+
+        self.assertTrue(
+            core._is_agy_limits_incomplete([
+                {"label": "Session (5-hour)", "percent": 0.0, "resetsAt": ""},
+                {"label": "Weekly (7-day)", "percent": 0.0, "resetsAt": ""},
+            ])
+        )
+        self.assertFalse(core._is_agy_limits_incomplete(parsed))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            (cache / "agy-limits-test.json").write_text(
+                '{"fetchedAtMs": 9999999999999, "limits": [{"label": "Session (5-hour)", "percent": 0.0, "resetsAt": ""}]}',
+                encoding="utf-8",
+            )
+            fake_cli = subprocess.CompletedProcess([], 0, stdout=core.json.dumps(payload), stderr="")
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "omarchy":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return fake_cli
+
+            with mock.patch.object(core, "AGENT_CACHE_DIR", cache), \
+                 mock.patch.object(core, "_LAST_AGY_REFRESH", 0.0), \
+                 mock.patch.object(core, "_find_agy_bin", return_value="/usr/bin/agy"), \
+                 mock.patch.object(core.subprocess, "run", side_effect=fake_run):
+                core.maybe_refresh_agy(force=True, active_account="nath@example.org")
+
+                self.assertEqual(
+                    [item["label"] for item in core.read_limits_for_provider("agy", active_account="nath@example.org")],
+                    ["Gemini weekly", "Gemini 5-hour", "Claude + GPT weekly"],
+                )
+                # Different account must not reuse antigravity-limits.json written for nath
+                self.assertEqual(
+                    [item["label"] for item in core.read_limits_for_provider("agy", active_account="other@example.org")],
+                    ["Session (5-hour)"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
