@@ -28,6 +28,154 @@ loader.exec_module(web)
 
 
 class WebAuthTests(unittest.TestCase):
+    def test_probe_response_limits_reject_content_length_and_chunked_overflow(self):
+        class Conn:
+            timeout = 1
+            sock = None
+        class Resp:
+            def __init__(self, length=None, chunks=()): self.length, self.chunks, self.reads = length, list(chunks), 0
+            def read(self, amt=None):
+                self.reads += 1
+                return self.chunks.pop(0) if self.chunks else b""
+        deadline = time.monotonic() + 2
+        for cap in (web.MAX_LIVENESS_BODY_BYTES, web.MAX_HEALTH_BODY_BYTES):
+            too_big = Resp(length=cap + 1)
+            with self.assertRaises(ValueError):
+                web._read_bounded_response(Conn(), too_big, deadline, cap)
+            self.assertEqual(too_big.reads, 0)
+            overflow = Resp(chunks=[b"x" * 4096] * (cap // 4096 + 2))
+            with self.assertRaises(ValueError):
+                web._read_bounded_response(Conn(), overflow, deadline, cap)
+            self.assertLessEqual(overflow.reads, cap // 4096 + 1)
+
+    def test_connected_peer_owner_fails_closed_without_matching_established_socket(self):
+        class Sock:
+            def getsockname(self): return ("127.0.0.1", 40000)
+            def getpeername(self): return ("127.0.0.1", 4660)
+        with mock.patch.object(Path, "read_text", return_value="  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"):
+            self.assertEqual(web._verify_connected_peer_owner(Sock()), (False, None))
+
+    def test_connected_peer_owner_rejects_wrong_uid_and_untrusted_process(self):
+        class Sock:
+            def getsockname(self): return ("127.0.0.1", 40000)
+            def getpeername(self): return ("127.0.0.1", 4660)
+        ip = web._encode_proc_ip(web.ipaddress.ip_address("127.0.0.1"))
+        header = "  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+        def proc_row(uid):
+            return header + f"   0: {ip}:1234 {ip}:9C40 01 00000000:00000000 00:00000000 00000000 {uid} 0 98765\n"
+        with mock.patch.object(Path, "read_text", side_effect=lambda *a, **k: proc_row(1001)), \
+             mock.patch.object(web.os, "getuid", return_value=1000):
+            self.assertEqual(web._verify_connected_peer_owner(Sock()), (False, None))
+        with mock.patch.object(Path, "read_text", side_effect=lambda *a, **k: proc_row(1000)), \
+             mock.patch.object(web.os, "getuid", return_value=1000), \
+             mock.patch.object(web, "_find_pid_for_socket_inodes", return_value=(424242, True)), \
+             mock.patch.object(web, "_is_omatokens_web_process", return_value=False):
+            self.assertEqual(web._verify_connected_peer_owner(Sock()), (False, None))
+
+        def read_ipv4_only_tcp(path_obj, *args, **kwargs):
+            if str(path_obj) == "/proc/net/tcp6":
+                raise FileNotFoundError("no ipv6")
+            return proc_row(1000)
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=read_ipv4_only_tcp), \
+             mock.patch.object(web.os, "getuid", return_value=1000), \
+             mock.patch.object(web, "_find_pid_for_socket_inodes", return_value=(os.getpid(), True)):
+            self.assertEqual(web._verify_connected_peer_owner(Sock()), (True, os.getpid()))
+
+    def test_slow_drip_probe_obeys_total_deadline(self):
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                try:
+                    for _ in range(30):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.08)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            def log_message(self, *_args): pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        start = time.monotonic()
+        try:
+            self.assertFalse(web._probe_liveness_and_health("127.0.0.1", "127.0.0.1", server.server_port, "T" * 48, total_timeout_s=0.3))
+            self.assertLess(time.monotonic() - start, 0.8)
+        finally:
+            server.shutdown(); server.server_close(); thread.join(timeout=2)
+
+    def test_slow_drip_headers_obey_total_deadline(self):
+        srv = web.socket.socket(web.socket.AF_INET, web.socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                while not stop_ev.is_set():
+                    try:
+                        conn.sendall(b"X-Slow: a\r\n")
+                    except OSError:
+                        break
+                    stop_ev.wait(0.05)
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        start = time.monotonic()
+        try:
+            self.assertFalse(web._probe_liveness_and_health("127.0.0.1", "127.0.0.1", port, "T" * 48, total_timeout_s=0.25))
+            self.assertLess(time.monotonic() - start, 0.8)
+        finally:
+            stop_ev.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def test_slow_drip_close_delimited_chunked_response_obeys_total_deadline(self):
+        srv = web.socket.socket(web.socket.AF_INET, web.socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                while not stop_ev.is_set():
+                    try:
+                        conn.sendall(b"1\r\n \r\n")
+                    except OSError:
+                        break
+                    stop_ev.wait(0.05)
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        start = time.monotonic()
+        try:
+            self.assertFalse(web._probe_liveness_and_health("127.0.0.1", "127.0.0.1", port, "T" * 48, check_health=False, total_timeout_s=0.25))
+            self.assertLess(time.monotonic() - start, 0.8)
+        finally:
+            stop_ev.set()
+            srv.close()
+            thread.join(timeout=2)
+
     def test_liveness_is_public_minimal_and_proves_valid_challenge(self):
         challenge = "valid_challenge_123456"
         status, headers, body = self.request("/api/liveness?challenge=" + challenge)
@@ -146,7 +294,14 @@ class WebAuthTests(unittest.TestCase):
             status = 200
             will_close = False
             def __init__(self, data): self.data = data
-            def read(self): return json.dumps(self.data).encode()
+            def read(self, amt=None):
+                data = json.dumps(self.data).encode()
+                if amt is None:
+                    return data
+                if not data:
+                    return b""
+                chunk, self._remaining = (getattr(self, "_remaining", data)[:amt], getattr(self, "_remaining", data)[amt:])
+                return chunk
 
         class FakeConnection:
             def __init__(self, address, port, timeout): self.address, self.port, self.sock = address, port, object()
@@ -162,9 +317,10 @@ class WebAuthTests(unittest.TestCase):
 
         seen = []
         with mock.patch.object(web.socket, "getaddrinfo", return_value=answers), \
-             mock.patch.object(web, "_verify_local_listener_address_owner", side_effect=lambda address, _port, _pid=None: address == "127.0.0.1"), \
+             mock.patch.object(web, "_verify_local_listener_address_owner", side_effect=lambda address, _port, _pid=None, **_kw: address == "127.0.0.1"), \
              mock.patch.object(web.http.client, "HTTPConnection", FakeConnection), \
-             mock.patch.object(web, "_pid_owned_by_current_user", return_value=True):
+             mock.patch.object(web, "_pid_owned_by_current_user", return_value=True), \
+             mock.patch.object(web, "_verify_connected_peer_owner", return_value=(True, os.getpid())):
             self.assertTrue(web._is_server_healthy("localhost", 0x1234, "T" * 48))
         self.assertTrue(seen)
         self.assertTrue(all(host == "127.0.0.1" for host, *_ in seen))
@@ -201,7 +357,14 @@ class WebAuthTests(unittest.TestCase):
             status = 200
             will_close = True
             def __init__(self, data): self.data = data
-            def read(self): return json.dumps(self.data).encode()
+            def read(self, amt=None):
+                data = json.dumps(self.data).encode()
+                if amt is None:
+                    return data
+                if not data:
+                    return b""
+                chunk, self._remaining = (getattr(self, "_remaining", data)[:amt], getattr(self, "_remaining", data)[amt:])
+                return chunk
 
         class Connection:
             instances = []

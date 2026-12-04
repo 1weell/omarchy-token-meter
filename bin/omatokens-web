@@ -3758,6 +3758,151 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
 # Single-instance PID Guard
 # ---------------------------------------------------------------------------
 
+PROBE_TOTAL_TIMEOUT_S = 1.0
+MAX_LIVENESS_BODY_BYTES = 16384
+MAX_HEALTH_BODY_BYTES = 262144
+
+
+def _encode_proc_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    packed = ip.packed
+    if ip.version == 4:
+        return (packed if sys.byteorder == "big" else packed[::-1]).hex().upper()
+    return "".join((chunk if sys.byteorder == "big" else chunk[::-1]).hex().upper() for chunk in (packed[i:i + 4] for i in range(0, 16, 4)))
+
+
+def _find_pid_for_socket_inodes(inodes: set[int], expected_pid: int | None = None) -> tuple[int | None, bool]:
+    pids = ([expected_pid] if expected_pid is not None else [])
+    try:
+        pids.extend(int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit() and _pid_owned_by_current_user(int(p.name)) and int(p.name) not in pids)
+    except OSError:
+        pass
+    proc_readable = False
+    for pid in pids:
+        if not pid:
+            continue
+        try:
+            fds = list((Path("/proc") / str(pid) / "fd").iterdir())
+            proc_readable = True
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            match = re.fullmatch(r"socket:\[(\d+)\]", target)
+            if match and int(match.group(1)) in inodes:
+                return pid, proc_readable
+    return None, proc_readable
+
+
+def _verify_connected_peer_owner(sock: Any, expected_pid: int | None = None) -> tuple[bool, int | None]:
+    if sock is None:
+        return False, None
+    try:
+        local = sock.getsockname()
+        peer = sock.getpeername()
+        local_ip = ipaddress.ip_address(local[0].split("%", 1)[0])
+        peer_ip = ipaddress.ip_address(peer[0].split("%", 1)[0])
+        local_port, peer_port = int(local[1]), int(peer[1])
+    except (OSError, ValueError, TypeError, IndexError):
+        return False, None
+    def encodings(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> set[tuple[str, str]]:
+        result = {("tcp6" if ip.version == 6 else "tcp", _encode_proc_ip(ip))}
+        if ip.version == 4:
+            result.add(("tcp6", "0000000000000000FFFF0000" + _encode_proc_ip(ip)))
+        elif ip.ipv4_mapped:
+            result.add(("tcp", _encode_proc_ip(ip.ipv4_mapped)))
+        return result
+    local_enc, peer_enc = encodings(local_ip), encodings(peer_ip)
+    matches: list[tuple[int, int]] = []
+    for table in ("tcp", "tcp6"):
+        try:
+            lines = (Path("/proc/net") / table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10 or fields[3] != "01":
+                continue
+            try:
+                la, lp = fields[1].split(":"); ra, rp = fields[2].split(":")
+                if ((table, la.upper()) in peer_enc and int(lp, 16) == peer_port
+                        and (table, ra.upper()) in local_enc and int(rp, 16) == local_port):
+                    matches.append((int(fields[7]), int(fields[9])))
+            except (ValueError, IndexError):
+                continue
+    if not matches or any(uid != os.getuid() for uid, _ in matches):
+        return False, None
+    peer_pid, _ = _find_pid_for_socket_inodes({inode for _, inode in matches}, expected_pid=expected_pid)
+    if peer_pid is None or (expected_pid is not None and peer_pid != expected_pid):
+        return False, None
+    if not (peer_pid == os.getpid() or _is_omatokens_web_process(peer_pid)):
+        return False, None
+    return True, peer_pid
+
+
+def _abort_probe_connection(conn: Any, sock_ref: list[Any] | None = None) -> None:
+    seen: list[Any] = []
+    for candidate in (getattr(conn, "sock", None), sock_ref[0] if sock_ref else None):
+        if candidate is not None and candidate not in seen:
+            seen.append(candidate)
+    for sock in seen:
+        for fn_name in ("shutdown", "close"):
+            fn = getattr(sock, fn_name, None)
+            if fn is not None:
+                try:
+                    fn(socket.SHUT_RDWR) if fn_name == "shutdown" else fn()
+                except Exception:
+                    pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _start_probe_deadline_timer(conn: Any, deadline: float, sock_ref: list[Any] | None = None) -> threading.Timer:
+    timer = threading.Timer(max(0.001, deadline - time.monotonic()), _abort_probe_connection, args=(conn, sock_ref))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _set_conn_deadline_timeout(conn: Any, deadline: float, sock: Any = None) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("probe deadline exceeded")
+    conn.timeout = remaining
+    target_sock = sock if sock is not None else getattr(conn, "sock", None)
+    if target_sock is not None and hasattr(target_sock, "settimeout"):
+        target_sock.settimeout(remaining)
+
+
+def _read_bounded_response(conn: Any, resp: Any, deadline: float, max_bytes: int, sock: Any = None) -> bytes:
+    length = getattr(resp, "length", None)
+    if length is None:
+        try:
+            getheader = getattr(resp, "getheader", None)
+            content_length = getheader("Content-Length") if getheader else None
+            length = int(content_length) if content_length is not None else None
+        except (ValueError, TypeError):
+            raise ValueError("invalid Content-Length")
+    if length is not None and length > max_bytes:
+        raise ValueError("response too large")
+    chunks = bytearray()
+    while True:
+        _set_conn_deadline_timeout(conn, deadline, sock)
+        reader = getattr(resp, "read1", resp.read)
+        chunk = reader(4096)
+        if not chunk:
+            if time.monotonic() > deadline:
+                raise TimeoutError("probe deadline exceeded")
+            break
+        chunks.extend(chunk)
+        if len(chunks) > max_bytes or time.monotonic() > deadline:
+            raise ValueError("response limit exceeded")
+    return bytes(chunks)
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -3806,12 +3951,10 @@ def _verify_local_listener_address_owner(address: str, port: int, expected_pid: 
             table = "tcp6" if ip.version == 6 else "tcp"
             if ip.version == 4:
                 ipv4_target = True
-                encoded_address = ip.packed if sys.byteorder == "big" else ip.packed[::-1]
-                encoded_address = encoded_address.hex().upper()
+                encoded_address = _encode_proc_ip(ip)
                 specific_encoded.add(("tcp6", "0000000000000000FFFF0000" + encoded_address))
             else:
-                chunks = (ip.packed[i:i + 4] for i in range(0, 16, 4))
-                encoded_address = "".join((chunk if sys.byteorder == "big" else chunk[::-1]).hex().upper() for chunk in chunks)
+                encoded_address = _encode_proc_ip(ip)
             specific_encoded.add((table, encoded_address))
         except ValueError:
             continue
@@ -3853,33 +3996,7 @@ def _verify_local_listener_address_owner(address: str, port: int, expected_pid: 
     if not matches:
         return not require_owner
     inodes = {inode for _, inode in matches}
-    pids = ([expected_pid] if expected_pid is not None else [])
-    try:
-        pids.extend(int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit() and _pid_owned_by_current_user(int(p.name)) and int(p.name) not in pids)
-    except OSError:
-        pass
-    owner_pid = None
-    proc_readable = False
-    for pid in pids:
-        if not pid:
-            continue
-        fd_dir = Path("/proc") / str(pid) / "fd"
-        try:
-            fds = list(fd_dir.iterdir())
-            proc_readable = True
-        except OSError:
-            continue
-        for fd in fds:
-            try:
-                target = os.readlink(fd)
-            except OSError:
-                continue
-            m = re.fullmatch(r"socket:\[(\d+)\]", target)
-            if m and int(m.group(1)) in inodes:
-                owner_pid = pid
-                break
-        if owner_pid is not None:
-            break
+    owner_pid, proc_readable = _find_pid_for_socket_inodes(inodes, expected_pid)
     if owner_pid is None:
         if require_owner:
             return False
@@ -3908,10 +4025,10 @@ def _verify_local_listener_owner(host: str, port: int, expected_pid: int | None 
 
 def _find_verified_liveness_address(host: str, port: int, token: str | None = None, expected_pid: int | None = None) -> str | None:
     active_token = token or _ACTIVE_TOKEN
-    if not active_token or not _verify_local_listener_owner(host, port, expected_pid=expected_pid):
+    if not active_token or not _verify_local_listener_owner(host, port, expected_pid=expected_pid, require_owner=True):
         return None
     for address in _resolve_candidate_addresses(host, port):
-        if not _verify_local_listener_address_owner(address, port, expected_pid):
+        if not _verify_local_listener_address_owner(address, port, expected_pid, require_owner=True):
             continue
         if _check_liveness_at_address(host, address, port, active_token):
             return address
@@ -3922,18 +4039,25 @@ def _forbid_reconnect() -> None:
     raise RuntimeError("reconnect forbidden")
 
 
-def _probe_liveness_and_health(host: str, address: str, port: int, token: str | None, expected_pid: int | None = None, check_health: bool = True) -> bool:
+def _probe_liveness_and_health(host: str, address: str, port: int, token: str | None, expected_pid: int | None = None, check_health: bool = True, total_timeout_s: float = PROBE_TOTAL_TIMEOUT_S) -> bool:
     active_token = token or _ACTIVE_TOKEN
     if not active_token:
         return False
     challenge = secrets.token_urlsafe(24)
-    conn = http.client.HTTPConnection(address, port, timeout=1.0)
+    deadline = time.monotonic() + total_timeout_s
+    conn = http.client.HTTPConnection(address, port, timeout=min(PROBE_TOTAL_TIMEOUT_S, max(0.05, deadline - time.monotonic())))
+    sock_ref: list[Any] = [None]
+    timer = _start_probe_deadline_timer(conn, deadline, sock_ref)
     try:
+        _set_conn_deadline_timeout(conn, deadline)
         conn.connect()
+        sock_ref[0] = conn.sock
         conn.connect = _forbid_reconnect
+        _set_conn_deadline_timeout(conn, deadline, sock_ref[0])
         conn.request("GET", f"/api/liveness?challenge={urllib.parse.quote(challenge)}", headers={"Host": f"{_format_url_host(host)}:{port}", "Connection": "keep-alive" if check_health else "close"})
         resp = conn.getresponse()
-        data = json.loads(resp.read().decode("utf-8"))
+        _set_conn_deadline_timeout(conn, deadline, sock_ref[0])
+        data = json.loads(_read_bounded_response(conn, resp, deadline, MAX_LIVENESS_BODY_BYTES, sock_ref[0]).decode("utf-8"))
         expected = _compute_liveness_proof(challenge, active_token)
         valid = (resp.status == 200 and data.get("status") == "ok" and data.get("service") == "omatokens-web"
                  and hmac.compare_digest(str(data.get("proof") or ""), expected))
@@ -3943,18 +4067,24 @@ def _probe_liveness_and_health(host: str, address: str, port: int, token: str | 
             return True
         if resp.will_close or conn.sock is None:
             return False
+        peer_ok, peer_pid = _verify_connected_peer_owner(conn.sock, expected_pid=expected_pid)
+        if not peer_ok:
+            return False
+        _set_conn_deadline_timeout(conn, deadline, sock_ref[0])
         conn.request("GET", "/api/health", headers={"Authorization": f"Bearer {active_token}", "Host": f"{_format_url_host(host)}:{port}", "Connection": "close"})
         health = conn.getresponse()
+        _set_conn_deadline_timeout(conn, deadline, sock_ref[0])
         if health.status != 200:
             return False
-        health_data = json.loads(health.read().decode("utf-8"))
+        health_data = json.loads(_read_bounded_response(conn, health, deadline, MAX_HEALTH_BODY_BYTES, sock_ref[0]).decode("utf-8"))
         pid = int(health_data.get("pid") or 0)
-        return (health_data.get("status") == "ok" and (expected_pid is None or pid == expected_pid)
+        return (health_data.get("status") == "ok" and pid == peer_pid and (expected_pid is None or pid == expected_pid)
                 and _pid_owned_by_current_user(pid))
     except Exception:
         return False
     finally:
-        conn.close()
+        timer.cancel()
+        _abort_probe_connection(conn, sock_ref)
 
 
 def _check_liveness_at_address(host: str, address: str, port: int, token: str | None = None) -> bool:
@@ -3965,12 +4095,12 @@ def _check_liveness_and_identity(host: str, port: int, token: str | None = None,
     return _find_verified_liveness_address(host, port, token, expected_pid) is not None
 
 
-def _is_server_healthy(host: str, port: int, token: str | None = None, expected_pid: int | None = None) -> bool:
+def _is_server_healthy(host: str, port: int, token: str | None = None, expected_pid: int | None = None, timeout_s: float = PROBE_TOTAL_TIMEOUT_S) -> bool:
     active_token = token or _ACTIVE_TOKEN
     if not active_token:
         return False
     for address in _resolve_candidate_addresses(host, port):
-        if _verify_local_listener_address_owner(address, port, expected_pid) and _probe_liveness_and_health(host, address, port, active_token, expected_pid, check_health=True):
+        if _verify_local_listener_address_owner(address, port, expected_pid, require_owner=True) and _probe_liveness_and_health(host, address, port, active_token, expected_pid, check_health=True, total_timeout_s=timeout_s):
             return True
     return False
 
@@ -4023,11 +4153,19 @@ def _probe_liveness_endpoint_status(host: str, port: int, expected_pid: int | No
     for address in _resolve_candidate_addresses(host, port):
         if not _verify_local_listener_address_owner(address, port, expected_pid, require_owner=True):
             continue
-        conn = http.client.HTTPConnection(address, port, timeout=1.0)
+        deadline = time.monotonic() + PROBE_TOTAL_TIMEOUT_S
+        conn = http.client.HTTPConnection(address, port, timeout=PROBE_TOTAL_TIMEOUT_S)
+        sock_ref: list[Any] = [None]
+        timer = _start_probe_deadline_timer(conn, deadline, sock_ref)
         try:
+            _set_conn_deadline_timeout(conn, deadline)
+            conn.connect()
+            sock_ref[0] = conn.sock
+            _set_conn_deadline_timeout(conn, deadline, sock_ref[0])
             conn.request("GET", "/api/liveness", headers={"Host": f"{_format_url_host(host)}:{port}", "Connection": "close"})
             resp = conn.getresponse()
-            body = resp.read()
+            _set_conn_deadline_timeout(conn, deadline, sock_ref[0])
+            body = _read_bounded_response(conn, resp, deadline, MAX_LIVENESS_BODY_BYTES, sock_ref[0])
             if resp.status == 200:
                 data = json.loads(body.decode("utf-8"))
                 if data.get("status") == "ok" and data.get("service") == "omatokens-web":
@@ -4037,7 +4175,8 @@ def _probe_liveness_endpoint_status(host: str, port: int, expected_pid: int | No
         except Exception:
             continue
         finally:
-            conn.close()
+            timer.cancel()
+            _abort_probe_connection(conn, sock_ref)
     return "unknown"
 
 
@@ -4183,7 +4322,7 @@ def main(argv: list[str] | None = None) -> int:
                     command.extend(["--token-file", str(TOKEN_PATH)])
                 proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline and not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN, expected_pid=proc.pid):
+                while time.monotonic() < deadline and not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN, expected_pid=proc.pid, timeout_s=min(PROBE_TOTAL_TIMEOUT_S, max(0.05, deadline - time.monotonic()))):
                     if proc.poll() is not None:
                         break
                     time.sleep(0.1)
