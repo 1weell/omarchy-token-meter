@@ -1,5 +1,7 @@
 import importlib.machinery
 import importlib.util
+import hmac
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,9 +12,11 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import unittest
 from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +28,478 @@ loader.exec_module(web)
 
 
 class WebAuthTests(unittest.TestCase):
+    def test_liveness_is_public_minimal_and_proves_valid_challenge(self):
+        challenge = "valid_challenge_123456"
+        status, headers, body = self.request("/api/liveness?challenge=" + challenge)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        data = json.loads(body)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["service"], "omatokens-web")
+        self.assertEqual(data["version"], web.VERSION)
+        self.assertNotIn("pid", data)
+        self.assertFalse({"db", "database", "accounts", "tokens"} & data.keys())
+        expected = hmac.new(web._ACTIVE_TOKEN.encode(), f"omatokens-liveness:v1:{challenge}".encode("ascii"), hashlib.sha256).hexdigest()
+        self.assertTrue(hmac.compare_digest(data.get("proof", ""), expected))
+        status, _, body = self.request("/api/liveness")
+        self.assertEqual(status, 200)
+        self.assertNotIn("proof", json.loads(body))
+        for invalid in ("short", "bad challenge with spaces"):
+            status, _, body = self.request("/api/liveness?challenge=" + urllib.parse.quote(invalid))
+            self.assertEqual(status, 200)
+            self.assertNotIn("proof", json.loads(body))
+        self.assertEqual(self.request("/api/health")[0], 401)
+
+    def test_liveness_checker_rejects_rogue_responses_without_credentials(self):
+        class RogueHandler(BaseHTTPRequestHandler):
+            seen = []
+            mode = "404"
+
+            def do_GET(self):
+                type(self).seen.append((self.path, dict(self.headers)))
+                if self.path.startswith("/api/liveness"):
+                    if type(self).mode == "fake":
+                        payload = b'{"status":"ok","service":"omatokens-web","proof":"forged"}'
+                        self.send_response(200)
+                    else:
+                        payload = b'{"error":"not found"}'
+                        self.send_response(404)
+                else:
+                    payload = b'{"status":"ok","pid":1}'
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        rogue = ThreadingHTTPServer(("127.0.0.1", 0), RogueHandler)
+        thread = threading.Thread(target=rogue.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for mode in ("404", "fake"):
+                RogueHandler.mode = mode
+                RogueHandler.seen.clear()
+                with mock.patch.object(web, "_verify_local_listener_owner", return_value=True):
+                    self.assertFalse(web._check_liveness_and_identity("127.0.0.1", rogue.server_port, "T" * 48))
+                    self.assertFalse(web._is_server_healthy("127.0.0.1", rogue.server_port, "T" * 48))
+                self.assertTrue(RogueHandler.seen)
+                self.assertTrue(all(path.startswith("/api/liveness") for path, _ in RogueHandler.seen))
+                for _, headers in RogueHandler.seen:
+                    self.assertFalse({"Authorization", "X-Omatokens-Token", "Cookie"} & {k.title() for k in headers})
+        finally:
+            rogue.shutdown()
+            rogue.server_close()
+            thread.join(timeout=2)
+
+    def test_listener_owner_rejects_foreign_uid_before_http(self):
+        tcp_text = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0100007F:1234 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1234        0 98765\n"
+        )
+        orig_read_text = Path.read_text
+
+        def fake_read_text(path_obj, *args, **kwargs):
+            if str(path_obj) == "/proc/net/tcp":
+                return tcp_text
+            if str(path_obj) == "/proc/net/tcp6":
+                return "  sl  local_address\n"
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=[(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]), \
+             mock.patch.object(Path, "read_text", fake_read_text), \
+             mock.patch.object(web.os, "getuid", return_value=1000):
+            self.assertFalse(web._verify_local_listener_owner("127.0.0.1", 0x1234))
+        with mock.patch.object(web, "_verify_local_listener_address_owner", return_value=False), \
+             mock.patch.object(web.http.client, "HTTPConnection") as connection:
+            self.assertFalse(web._is_server_healthy("127.0.0.1", 0x1234, "T" * 48))
+        connection.assert_not_called()
+
+    def test_localhost_uses_legitimate_ipv4_when_ipv6_listener_is_foreign(self):
+        tcp_text = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   1: 0100007F:1234 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 98766\n"
+        )
+        orig_read_text = Path.read_text
+
+        def fake_read_text(path_obj, *args, **kwargs):
+            if str(path_obj) == "/proc/net/tcp":
+                return tcp_text
+            if str(path_obj) == "/proc/net/tcp6":
+                return (
+                    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                    "   0: 00000000000000000000000000000001:1234 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1234        0 98765\n"
+                )
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        answers = [
+            (web.socket.AF_INET6, web.socket.SOCK_STREAM, 6, "", ("::1", 0, 0, 0)),
+            (web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ]
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=answers), \
+             mock.patch.object(Path, "read_text", fake_read_text), \
+             mock.patch.object(web.os, "getuid", return_value=1000):
+            self.assertTrue(web._verify_local_listener_owner("localhost", 0x1234))
+
+        class FakeResponse:
+            status = 200
+            will_close = False
+            def __init__(self, data): self.data = data
+            def read(self): return json.dumps(self.data).encode()
+
+        class FakeConnection:
+            def __init__(self, address, port, timeout): self.address, self.port, self.sock = address, port, object()
+            def connect(self): pass
+            def request(self, method, path, headers): seen.append((self.address, path, headers.get("Host"), headers.get("Authorization")))
+            def getresponse(self):
+                path = seen[-1][1]
+                if path.startswith("/api/liveness"):
+                    challenge = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)["challenge"][0]
+                    return FakeResponse({"status":"ok", "service":"omatokens-web", "proof":web._compute_liveness_proof(challenge, "T" * 48)})
+                return FakeResponse({"status":"ok", "pid":os.getpid()})
+            def close(self): pass
+
+        seen = []
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=answers), \
+             mock.patch.object(web, "_verify_local_listener_address_owner", side_effect=lambda address, _port, _pid=None: address == "127.0.0.1"), \
+             mock.patch.object(web.http.client, "HTTPConnection", FakeConnection), \
+             mock.patch.object(web, "_pid_owned_by_current_user", return_value=True):
+            self.assertTrue(web._is_server_healthy("localhost", 0x1234, "T" * 48))
+        self.assertTrue(seen)
+        self.assertTrue(all(host == "127.0.0.1" for host, *_ in seen))
+        self.assertTrue(all(host_header == "localhost:4660" for _, _, host_header, _ in seen))
+        self.assertTrue(all(path.startswith("/api/liveness") or path == "/api/health" for _, path, *_ in seen))
+
+    def test_listener_owner_ignores_foreign_tcp6_wildcard_for_ipv4_target(self):
+        tcp6_text = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 00000000000000000000000000000000:1234 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1234        0 98765\n"
+        )
+        orig_read_text = Path.read_text
+
+        def fake_read_text(path_obj, *args, **kwargs):
+            if str(path_obj) == "/proc/net/tcp":
+                return "  sl  local_address\n"
+            if str(path_obj) == "/proc/net/tcp6":
+                return tcp6_text
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=[(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]), \
+             mock.patch.object(Path, "read_text", fake_read_text), \
+             mock.patch.object(web, "_ipv6_bindv6only_enabled", return_value=False), \
+             mock.patch.object(web.os, "getuid", return_value=1000):
+            self.assertFalse(web._verify_local_listener_owner("127.0.0.1", 0x1234))
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=[(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]), \
+             mock.patch.object(Path, "read_text", fake_read_text), \
+             mock.patch.object(web, "_ipv6_bindv6only_enabled", return_value=True), \
+             mock.patch.object(web.os, "getuid", return_value=1000):
+            self.assertTrue(web._verify_local_listener_owner("127.0.0.1", 0x1234))
+
+    def test_liveness_connection_close_never_sends_authenticated_health(self):
+        class Response:
+            status = 200
+            will_close = True
+            def __init__(self, data): self.data = data
+            def read(self): return json.dumps(self.data).encode()
+
+        class Connection:
+            instances = []
+            def __init__(self, *_args, **_kwargs): self.sock = object(); self.requests = []; self.__class__.instances.append(self)
+            def connect(self): pass
+            def request(self, method, path, headers): self.requests.append((method, path, headers))
+            def getresponse(self):
+                challenge = urllib.parse.parse_qs(urllib.parse.urlparse(self.requests[-1][1]).query)["challenge"][0]
+                return Response({"status":"ok", "service":"omatokens-web", "proof":web._compute_liveness_proof(challenge, "T" * 48)})
+            def close(self): pass
+
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=[(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]), \
+             mock.patch.object(web, "_verify_local_listener_address_owner", return_value=True), \
+             mock.patch.object(web.http.client, "HTTPConnection", Connection):
+            self.assertFalse(web._is_server_healthy("127.0.0.1", 4660, "T" * 48))
+        self.assertEqual(len(Connection.instances), 1)
+        self.assertEqual(len(Connection.instances[0].requests), 1)
+        self.assertTrue(Connection.instances[0].requests[0][1].startswith("/api/liveness"))
+        self.assertNotIn("Authorization", Connection.instances[0].requests[0][2])
+
+    def test_listener_owner_prefers_specific_bind_over_foreign_wildcard(self):
+        tcp_text = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0100007F:1234 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 98765\n"
+            "   1: 00000000:1234 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1234        0 98766\n"
+        )
+        orig_read_text = Path.read_text
+
+        def fake_read_text(path_obj, *args, **kwargs):
+            if str(path_obj) == "/proc/net/tcp":
+                return tcp_text
+            if str(path_obj) == "/proc/net/tcp6":
+                return "  sl  local_address\n"
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        orig_iterdir = Path.iterdir
+        fake_pid = os.getpid()
+
+        def fake_iterdir(path_obj):
+            if str(path_obj) == "/proc":
+                return iter([Path(f"/proc/{fake_pid}")])
+            if str(path_obj) == f"/proc/{fake_pid}/fd":
+                return iter([Path(f"/proc/{fake_pid}/fd/3")])
+            return orig_iterdir(path_obj)
+
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=[(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]), \
+             mock.patch.object(Path, "read_text", fake_read_text), \
+             mock.patch.object(Path, "iterdir", fake_iterdir), \
+             mock.patch.object(web.os, "readlink", return_value="socket:[98765]"), \
+             mock.patch.object(web, "_pid_owned_by_current_user", return_value=True), \
+             mock.patch.object(web, "_is_omatokens_web_process", return_value=False), \
+             mock.patch.object(web.os, "getuid", return_value=1000):
+            self.assertTrue(web._verify_local_listener_owner("127.0.0.1", 0x1234))
+
+    def test_same_uid_unrecognized_listener_rejected_before_http(self):
+        tcp_text = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0100007F:1234 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 98765\n"
+        )
+        orig_read_text = Path.read_text
+        orig_iterdir = Path.iterdir
+        fake_pid = 424242
+
+        def fake_read_text(path_obj, *args, **kwargs):
+            if str(path_obj) == "/proc/net/tcp":
+                return tcp_text
+            if str(path_obj) == "/proc/net/tcp6":
+                return "  sl  local_address\n"
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        def fake_iterdir(path_obj):
+            if str(path_obj) == "/proc":
+                return iter([Path(f"/proc/{fake_pid}")])
+            if str(path_obj) == f"/proc/{fake_pid}/fd":
+                return iter([Path(f"/proc/{fake_pid}/fd/3")])
+            return orig_iterdir(path_obj)
+
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=[(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]), \
+             mock.patch.object(Path, "read_text", fake_read_text), \
+             mock.patch.object(Path, "iterdir", fake_iterdir), \
+             mock.patch.object(web.os, "readlink", return_value="socket:[98765]"), \
+             mock.patch.object(web, "_pid_owned_by_current_user", return_value=True), \
+             mock.patch.object(web, "_is_omatokens_web_process", return_value=False), \
+             mock.patch.object(web.os, "getuid", return_value=1000):
+            self.assertFalse(web._verify_local_listener_owner("127.0.0.1", 0x1234))
+
+    def test_legitimate_server_liveness_and_expected_pid(self):
+        with mock.patch.object(web, "_verify_local_listener_owner", return_value=True):
+            self.assertTrue(web._check_liveness_and_identity("127.0.0.1", self.server.server_port, web._ACTIVE_TOKEN))
+            self.assertTrue(web._is_server_healthy("127.0.0.1", self.server.server_port, web._ACTIVE_TOKEN, expected_pid=os.getpid()))
+            self.assertFalse(web._is_server_healthy("127.0.0.1", self.server.server_port, web._ACTIVE_TOKEN, expected_pid=os.getpid() + 1))
+
+    def test_health_probe_bypasses_http_proxy_for_resolved_loopback(self):
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9", "NO_PROXY": "localhost", "no_proxy": "localhost"}), \
+             mock.patch.object(web, "_verify_local_listener_owner", return_value=True), \
+             mock.patch.object(web, "_verify_local_listener_address_owner", return_value=True), \
+             mock.patch.object(web, "api_health", return_value={"status": "ok", "tokens_db_ok": True, "pid": os.getpid()}):
+            self.assertTrue(web._is_server_healthy("localhost", self.server.server_port, web._ACTIVE_TOKEN, expected_pid=os.getpid()))
+
+    def test_open_rejects_rogue_server_without_sending_owner_token(self):
+        class RogueHandler(BaseHTTPRequestHandler):
+            seen = []
+
+            def do_GET(self):
+                type(self).seen.append((self.path, dict(self.headers)))
+                self.send_error(404)
+
+            def log_message(self, *_args):
+                pass
+
+        rogue = ThreadingHTTPServer(("127.0.0.1", 0), RogueHandler)
+        thread = threading.Thread(target=rogue.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                token_path = Path(tmp) / "web.token"
+                web._write_private_file(token_path, "owner-secret-token-" + ("X" * 32) + "\n")
+                fake_proc = mock.Mock()
+                fake_proc.pid = os.getpid() + 999999
+                fake_proc.poll.return_value = 1
+                with mock.patch.object(web, "PID_PATH", Path(tmp) / "web.pid"), \
+                     mock.patch.object(web, "_verify_local_listener_owner", return_value=True), \
+                     mock.patch.object(web.subprocess, "Popen", return_value=fake_proc) as popen:
+                    result = web.main(["--open", "--host", "127.0.0.1", "--port", str(rogue.server_port), "--token-file", str(token_path)])
+                self.assertNotEqual(result, 0)
+                self.assertEqual(popen.call_count, 1)
+                self.assertNotIn("xdg-open", popen.call_args[0][0])
+            self.assertTrue(RogueHandler.seen)
+            self.assertTrue(all(path.startswith("/api/liveness") for path, _ in RogueHandler.seen))
+            for _, headers in RogueHandler.seen:
+                self.assertFalse({"Authorization", "X-Omatokens-Token", "Cookie"} & {k.title() for k in headers})
+        finally:
+            rogue.shutdown()
+            rogue.server_close()
+            thread.join(timeout=2)
+
+    def test_open_replaces_legacy_omatokens_server_without_liveness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_path = Path(tmp) / "web.pid"
+            token_path = Path(tmp) / "web.token"
+            web._write_private_file(token_path, "owner-secret-token-" + ("Y" * 32) + "\n")
+            legacy_pid = os.getpid() + 888888
+            web._write_private_file(pid_path, json.dumps({"pid": legacy_pid, "port": 8765}))
+            alive_calls = {"n": 0}
+
+            def fake_alive(pid):
+                if pid != legacy_pid:
+                    return False
+                alive_calls["n"] += 1
+                return alive_calls["n"] == 1
+
+            fake_proc = mock.Mock()
+            fake_proc.pid = os.getpid()
+            fake_proc.poll.return_value = None
+            healthy_seq = iter([False, True, True])
+            with mock.patch.object(web, "PID_PATH", pid_path), \
+                 mock.patch.object(web, "_is_server_healthy", side_effect=lambda *_a, **_kw: next(healthy_seq)), \
+                 mock.patch.object(web, "_is_pid_alive", side_effect=fake_alive), \
+                 mock.patch.object(web, "_is_omatokens_web_process", return_value=True), \
+                 mock.patch.object(web, "_process_token_path", return_value=token_path.resolve()), \
+                 mock.patch.object(web, "_verify_local_listener_owner", return_value=True), \
+                 mock.patch.object(web, "_probe_liveness_endpoint_status", return_value="legacy"), \
+                 mock.patch.object(web, "_is_systemd_unit_pid", return_value=False), \
+                 mock.patch.object(web, "_signal_web_server", return_value=True) as sig, \
+                 mock.patch.object(web.subprocess, "Popen", return_value=fake_proc) as popen:
+                result = web.main(["--open", "--host", "127.0.0.1", "--port", "8765", "--token-file", str(token_path)])
+            self.assertEqual(result, 0)
+            sig.assert_called_once_with(legacy_pid, web.signal.SIGTERM)
+            self.assertEqual(popen.call_count, 2)
+            self.assertEqual(popen.call_args_list[1][0][0][0], "xdg-open")
+
+    def test_replace_legacy_restarts_systemd_and_ignores_stale_or_inconclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_path = Path(tmp) / "web.pid"
+            token_path = Path(tmp) / "web.token"
+            web._write_private_file(token_path, "owner-secret-token-" + ("S" * 32) + "\n")
+            legacy_pid = os.getpid() + 555555
+            web._write_private_file(pid_path, json.dumps({"pid": legacy_pid, "port": 8765}))
+
+            # Legacy server with a different --token-file must never be signaled.
+            with mock.patch.object(web, "PID_PATH", pid_path), \
+                 mock.patch.object(web, "TOKEN_PATH", token_path), \
+                 mock.patch.object(web, "_is_pid_alive", return_value=True), \
+                 mock.patch.object(web, "_is_omatokens_web_process", return_value=True), \
+                 mock.patch.object(web, "_process_token_path", return_value=(Path(tmp) / "other.token").resolve()), \
+                 mock.patch.object(web, "_signal_web_server") as sig:
+                self.assertFalse(web._replace_legacy_server_if_needed("127.0.0.1", 8765))
+            sig.assert_not_called()
+
+            # Stale PID with no matching listener on port must never be signaled.
+            with mock.patch.object(web, "PID_PATH", pid_path), \
+                 mock.patch.object(web, "TOKEN_PATH", token_path), \
+                 mock.patch.object(web, "_is_pid_alive", return_value=True), \
+                 mock.patch.object(web, "_is_omatokens_web_process", return_value=True), \
+                 mock.patch.object(web, "_process_token_path", return_value=token_path.resolve()), \
+                 mock.patch.object(web.socket, "getaddrinfo", return_value=[(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]), \
+                 mock.patch.object(Path, "read_text", return_value="  sl  local_address\n"), \
+                 mock.patch.object(web, "_signal_web_server") as sig:
+                self.assertFalse(web._replace_legacy_server_if_needed("127.0.0.1", 8765))
+            sig.assert_not_called()
+
+            # Inconclusive probe ("unknown") must never trigger SIGTERM or systemd restart.
+            with mock.patch.object(web, "PID_PATH", pid_path), \
+                 mock.patch.object(web, "TOKEN_PATH", token_path), \
+                 mock.patch.object(web, "_is_pid_alive", return_value=True), \
+                 mock.patch.object(web, "_is_omatokens_web_process", return_value=True), \
+                 mock.patch.object(web, "_process_token_path", return_value=token_path.resolve()), \
+                 mock.patch.object(web, "_verify_local_listener_owner", return_value=True), \
+                 mock.patch.object(web, "_probe_liveness_endpoint_status", return_value="unknown"), \
+                 mock.patch.object(web, "_signal_web_server") as sig, \
+                 mock.patch.object(web.subprocess, "run") as run_cmd:
+                self.assertFalse(web._replace_legacy_server_if_needed("127.0.0.1", 8765))
+            sig.assert_not_called()
+            run_cmd.assert_not_called()
+
+            # Systemd-supervised legacy server triggers `systemctl --user restart` instead of SIGTERM/Popen.
+            healthy_seq = iter([False, True, True])
+            with mock.patch.object(web, "PID_PATH", pid_path), \
+                 mock.patch.object(web, "_is_server_healthy", side_effect=lambda *_a, **_kw: next(healthy_seq)), \
+                 mock.patch.object(web, "_is_pid_alive", return_value=True), \
+                 mock.patch.object(web, "_is_omatokens_web_process", return_value=True), \
+                 mock.patch.object(web, "_process_token_path", return_value=token_path.resolve()), \
+                 mock.patch.object(web, "_verify_local_listener_owner", return_value=True), \
+                 mock.patch.object(web, "_probe_liveness_endpoint_status", return_value="legacy"), \
+                 mock.patch.object(web, "_is_systemd_unit_pid", return_value=True), \
+                 mock.patch.object(web, "_signal_web_server") as sig, \
+                 mock.patch.object(web.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_cmd, \
+                 mock.patch.object(web.subprocess, "Popen") as popen:
+                result = web.main(["--open", "--host", "127.0.0.1", "--port", "8765", "--token-file", str(token_path)])
+            self.assertEqual(result, 0)
+            sig.assert_not_called()
+            run_cmd.assert_called_once_with(["systemctl", "--user", "restart", "omarchy-tokens-web.service"], capture_output=True, timeout=5.0, check=False)
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args[0][0][0], "xdg-open")
+
+            # Systemd restart timeout is handled gracefully without raising TimeoutExpired.
+            with mock.patch.object(web, "PID_PATH", pid_path), \
+                 mock.patch.object(web, "TOKEN_PATH", token_path), \
+                 mock.patch.object(web, "_is_pid_alive", return_value=True), \
+                 mock.patch.object(web, "_is_omatokens_web_process", return_value=True), \
+                 mock.patch.object(web, "_process_token_path", return_value=token_path.resolve()), \
+                 mock.patch.object(web, "_verify_local_listener_owner", return_value=True), \
+                 mock.patch.object(web, "_probe_liveness_endpoint_status", return_value="legacy"), \
+                 mock.patch.object(web, "_is_systemd_unit_pid", return_value=True), \
+                 mock.patch.object(web, "_is_server_healthy", return_value=True), \
+                 mock.patch.object(web.subprocess, "run", side_effect=subprocess.TimeoutExpired(["systemctl"], 5.0)):
+                self.assertTrue(web._replace_legacy_server_if_needed("127.0.0.1", 8765))
+
+    def test_open_does_not_terminate_healthy_server_with_different_token(self):
+        class OtherTokenHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if self.path.startswith("/api/liveness"):
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    payload = {"status": "ok", "service": "omatokens-web", "version": web.VERSION}
+                    if "challenge" in qs:
+                        payload["proof"] = web._compute_liveness_proof(qs["challenge"][0], "T" * 48)
+                    body = json.dumps(payload).encode()
+                    self.send_response(200)
+                else:
+                    body = b'{"status":"error","error":"Unauthorized"}'
+                    self.send_response(401)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        other = ThreadingHTTPServer(("127.0.0.1", 0), OtherTokenHandler)
+        thread = threading.Thread(target=other.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                pid_path = Path(tmp) / "web.pid"
+                token_path = Path(tmp) / "other.token"
+                web._write_private_file(token_path, "other-secret-token-" + ("Z" * 32) + "\n")
+                other_pid = os.getpid() + 666666
+                web._write_private_file(pid_path, json.dumps({"pid": other_pid, "port": other.server_port}))
+                fake_proc = mock.Mock()
+                fake_proc.pid = os.getpid() + 777777
+                fake_proc.poll.return_value = 1
+                with mock.patch.object(web, "PID_PATH", pid_path), \
+                     mock.patch.object(web, "_is_pid_alive", side_effect=lambda pid: pid == other_pid), \
+                     mock.patch.object(web, "_verify_local_listener_owner", return_value=True), \
+                     mock.patch.object(web, "_verify_local_listener_address_owner", return_value=True), \
+                     mock.patch.object(web, "_is_omatokens_web_process", return_value=True), \
+                     mock.patch.object(web, "_signal_web_server") as sig, \
+                     mock.patch.object(web.subprocess, "Popen", return_value=fake_proc):
+                    result = web.main(["--open", "--host", "127.0.0.1", "--port", str(other.server_port), "--token-file", str(token_path)])
+                self.assertEqual(result, 1)
+                sig.assert_not_called()
+        finally:
+            other.shutdown()
+            other.server_close()
+            thread.join(timeout=2)
+
     def test_unrelated_token_parent_permissions_are_preserved(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "shared"

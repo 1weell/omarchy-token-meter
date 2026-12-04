@@ -11,10 +11,12 @@ from __future__ import annotations
 import argparse
 import collections
 import csv
+import http.client
 import datetime as dt
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import importlib.machinery
 import importlib.util
 import io
@@ -24,6 +26,7 @@ import os
 import re
 import signal
 import secrets
+import socket
 import sqlite3
 import stat
 import statistics
@@ -3641,6 +3644,13 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             if path == "/api/auth/status":
                 self._send_json({"status": "ok", "authenticated": self._is_authenticated()})
                 return
+            if path == "/api/liveness":
+                payload = {"status": "ok", "service": "omatokens-web", "version": VERSION}
+                challenge = q.get("challenge", "")
+                if re.fullmatch(r"[A-Za-z0-9_-]{16,128}", challenge):
+                    payload["proof"] = _compute_liveness_proof(challenge)
+                self._send_json(payload)
+                return
             if path.startswith("/api/") and not self._is_authenticated():
                 self._unauthorized()
                 return
@@ -3760,21 +3770,208 @@ def _is_pid_alive(pid: int) -> bool:
         return True
 
 
-def _is_server_healthy(host: str, port: int, token: str | None = None, expected_pid: int | None = None) -> bool:
-    url = f"http://{host}:{port}/api/health"
+def _format_url_host(host: str) -> str:
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def _compute_liveness_proof(challenge: str, token: str | None = None) -> str:
+    secret = (_ACTIVE_TOKEN if token is None else token).encode("utf-8")
+    message = f"omatokens-liveness:v1:{challenge}".encode("ascii")
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def _resolve_candidate_addresses(host: str, port: int) -> list[str]:
+    """Resolve host to ordered, deduplicated address candidates."""
     try:
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token or _ACTIVE_TOKEN}"})
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data.get("status") != "ok":
-                    return False
-                pid = int(data.get("pid") or 0)
-                if expected_pid is not None and pid != expected_pid:
-                    return False
-                return _pid_owned_by_current_user(pid)
-    except Exception:
+        addresses = list(dict.fromkeys(item[4][0].split("%", 1)[0] for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+    except (OSError, ValueError):
+        try:
+            addresses = [str(ipaddress.ip_address(host.split("%", 1)[0]))]
+        except ValueError:
+            return []
+    return addresses
+
+
+def _verify_local_listener_address_owner(address: str, port: int, expected_pid: int | None = None, *, require_owner: bool = False) -> bool:
+    """Reject foreign or unexpected processes listening on one local address."""
+    addresses = [address]
+    if not addresses:
+        return True
+    # Convert candidate addresses to procfs representation.
+    specific_encoded: set[tuple[str, str]] = set()
+    ipv4_target = False
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+            table = "tcp6" if ip.version == 6 else "tcp"
+            if ip.version == 4:
+                ipv4_target = True
+                encoded_address = ip.packed if sys.byteorder == "big" else ip.packed[::-1]
+                encoded_address = encoded_address.hex().upper()
+                specific_encoded.add(("tcp6", "0000000000000000FFFF0000" + encoded_address))
+            else:
+                chunks = (ip.packed[i:i + 4] for i in range(0, 16, 4))
+                encoded_address = "".join((chunk if sys.byteorder == "big" else chunk[::-1]).hex().upper() for chunk in chunks)
+            specific_encoded.add((table, encoded_address))
+        except ValueError:
+            continue
+    wildcard_addresses = {"tcp": "00000000", "tcp6": "00000000000000000000000000000000"}
+    specific_matches: list[tuple[int, int]] = []
+    tcp_wildcard_matches: list[tuple[int, int]] = []
+    tcp6_wildcard_matches: list[tuple[int, int]] = []
+    for table in ("tcp", "tcp6"):
+        try:
+            lines = (Path("/proc/net") / table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10 or fields[3] != "0A":
+                continue
+            try:
+                local_addr, local_port = fields[1].split(":")
+                if int(local_port, 16) != port:
+                    continue
+                match = (int(fields[7]), int(fields[9]))
+                if (table, local_addr.upper()) in specific_encoded:
+                    specific_matches.append(match)
+                elif table == "tcp" and local_addr.upper() == wildcard_addresses[table]:
+                    tcp_wildcard_matches.append(match)
+                elif table == "tcp6" and local_addr.upper() == wildcard_addresses[table]:
+                    tcp6_wildcard_matches.append(match)
+            except (ValueError, IndexError):
+                continue
+    if specific_matches:
+        matches = specific_matches
+    elif ipv4_target:
+        matches = tcp_wildcard_matches or (tcp6_wildcard_matches if not _ipv6_bindv6only_enabled() else [])
+    else:
+        matches = tcp6_wildcard_matches
+    for uid, _inode in matches:
+        if uid != os.getuid():
+            return False
+    if not matches:
+        return not require_owner
+    inodes = {inode for _, inode in matches}
+    pids = ([expected_pid] if expected_pid is not None else [])
+    try:
+        pids.extend(int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit() and _pid_owned_by_current_user(int(p.name)) and int(p.name) not in pids)
+    except OSError:
         pass
+    owner_pid = None
+    proc_readable = False
+    for pid in pids:
+        if not pid:
+            continue
+        fd_dir = Path("/proc") / str(pid) / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+            proc_readable = True
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            m = re.fullmatch(r"socket:\[(\d+)\]", target)
+            if m and int(m.group(1)) in inodes:
+                owner_pid = pid
+                break
+        if owner_pid is not None:
+            break
+    if owner_pid is None:
+        if require_owner:
+            return False
+        if expected_pid is not None and _is_pid_alive(expected_pid) and proc_readable:
+            return False
+        return True
+    if expected_pid is not None and owner_pid != expected_pid:
+        return False
+    return owner_pid == os.getpid() or _is_omatokens_web_process(owner_pid)
+
+
+def _ipv6_bindv6only_enabled() -> bool:
+    try:
+        return Path("/proc/sys/net/ipv6/bindv6only").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def _verify_local_listener_owner(host: str, port: int, expected_pid: int | None = None, *, require_owner: bool = False) -> bool:
+    """Accept host when at least one resolved local address has an allowed owner."""
+    addresses = _resolve_candidate_addresses(host, port)
+    if not addresses:
+        return not require_owner
+    return any(_verify_local_listener_address_owner(address, port, expected_pid, require_owner=require_owner) for address in addresses)
+
+
+def _find_verified_liveness_address(host: str, port: int, token: str | None = None, expected_pid: int | None = None) -> str | None:
+    active_token = token or _ACTIVE_TOKEN
+    if not active_token or not _verify_local_listener_owner(host, port, expected_pid=expected_pid):
+        return None
+    for address in _resolve_candidate_addresses(host, port):
+        if not _verify_local_listener_address_owner(address, port, expected_pid):
+            continue
+        if _check_liveness_at_address(host, address, port, active_token):
+            return address
+    return None
+
+
+def _forbid_reconnect() -> None:
+    raise RuntimeError("reconnect forbidden")
+
+
+def _probe_liveness_and_health(host: str, address: str, port: int, token: str | None, expected_pid: int | None = None, check_health: bool = True) -> bool:
+    active_token = token or _ACTIVE_TOKEN
+    if not active_token:
+        return False
+    challenge = secrets.token_urlsafe(24)
+    conn = http.client.HTTPConnection(address, port, timeout=1.0)
+    try:
+        conn.connect()
+        conn.connect = _forbid_reconnect
+        conn.request("GET", f"/api/liveness?challenge={urllib.parse.quote(challenge)}", headers={"Host": f"{_format_url_host(host)}:{port}", "Connection": "keep-alive" if check_health else "close"})
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        expected = _compute_liveness_proof(challenge, active_token)
+        valid = (resp.status == 200 and data.get("status") == "ok" and data.get("service") == "omatokens-web"
+                 and hmac.compare_digest(str(data.get("proof") or ""), expected))
+        if not valid:
+            return False
+        if not check_health:
+            return True
+        if resp.will_close or conn.sock is None:
+            return False
+        conn.request("GET", "/api/health", headers={"Authorization": f"Bearer {active_token}", "Host": f"{_format_url_host(host)}:{port}", "Connection": "close"})
+        health = conn.getresponse()
+        if health.status != 200:
+            return False
+        health_data = json.loads(health.read().decode("utf-8"))
+        pid = int(health_data.get("pid") or 0)
+        return (health_data.get("status") == "ok" and (expected_pid is None or pid == expected_pid)
+                and _pid_owned_by_current_user(pid))
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def _check_liveness_at_address(host: str, address: str, port: int, token: str | None = None) -> bool:
+    return _probe_liveness_and_health(host, address, port, token, check_health=False)
+
+
+def _check_liveness_and_identity(host: str, port: int, token: str | None = None, expected_pid: int | None = None) -> bool:
+    return _find_verified_liveness_address(host, port, token, expected_pid) is not None
+
+
+def _is_server_healthy(host: str, port: int, token: str | None = None, expected_pid: int | None = None) -> bool:
+    active_token = token or _ACTIVE_TOKEN
+    if not active_token:
+        return False
+    for address in _resolve_candidate_addresses(host, port):
+        if _verify_local_listener_address_owner(address, port, expected_pid) and _probe_liveness_and_health(host, address, port, active_token, expected_pid, check_health=True):
+            return True
     return False
 
 
@@ -3795,7 +3992,7 @@ def _is_omatokens_web_process(pid: int) -> bool:
     return b"omatokens-web" in info
 
 
-def _signal_web_server_reload(pid: int) -> bool:
+def _signal_web_server(pid: int, sig: int = signal.SIGHUP) -> bool:
     """Signal only a live, same-user omatokens-web process from our PID file."""
     if pid <= 0 or not _is_pid_alive(pid) or not _is_omatokens_web_process(pid):
         return False
@@ -3806,15 +4003,101 @@ def _signal_web_server_reload(pid: int) -> bool:
             # Recheck after acquiring a stable reference to avoid signaling a reused PID.
             if not _is_omatokens_web_process(pid):
                 return False
-            signal.pidfd_send_signal(pidfd, signal.SIGHUP)
+            signal.pidfd_send_signal(pidfd, sig)
         else:
-            os.kill(pid, signal.SIGHUP)
+            os.kill(pid, sig)
         return True
     except (OSError, ProcessLookupError):
         return False
     finally:
         if pidfd is not None:
             os.close(pidfd)
+
+
+def _signal_web_server_reload(pid: int) -> bool:
+    return _signal_web_server(pid, signal.SIGHUP)
+
+
+def _probe_liveness_endpoint_status(host: str, port: int, expected_pid: int | None = None) -> str:
+    """Distinguish modern ('present'), pre-liveness ('legacy'), and inconclusive ('unknown') listeners."""
+    for address in _resolve_candidate_addresses(host, port):
+        if not _verify_local_listener_address_owner(address, port, expected_pid, require_owner=True):
+            continue
+        conn = http.client.HTTPConnection(address, port, timeout=1.0)
+        try:
+            conn.request("GET", "/api/liveness", headers={"Host": f"{_format_url_host(host)}:{port}", "Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200:
+                data = json.loads(body.decode("utf-8"))
+                if data.get("status") == "ok" and data.get("service") == "omatokens-web":
+                    return "present"
+            elif resp.status in (401, 404):
+                return "legacy"
+        except Exception:
+            continue
+        finally:
+            conn.close()
+    return "unknown"
+
+
+def _is_systemd_unit_pid(pid: int, unit: str = "omarchy-tokens-web.service") -> bool:
+    try:
+        return unit in (Path("/proc") / str(pid) / "cgroup").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
+def _process_token_path(pid: int) -> Path | None:
+    try:
+        raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return None
+    parts = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+    for idx, arg in enumerate(parts):
+        if arg == "--token-file" and idx + 1 < len(parts):
+            return Path(parts[idx + 1]).expanduser().resolve()
+        if arg.startswith("--token-file="):
+            return Path(arg.split("=", 1)[1]).expanduser().resolve()
+    return (DATA_DIR / "web.token").resolve()
+
+
+def _replace_legacy_server_if_needed(host: str, port: int, token: str | None = None, *, allow_systemd_restart: bool = True) -> bool:
+    """Safely upgrade a positively verified legacy omatokens-web; return True if systemd restart restored health."""
+    existing_pid, existing_port = _read_pid_file()
+    if not existing_pid or existing_pid == os.getpid():
+        return False
+    if existing_port not in (0, port):
+        return False
+    if not _is_pid_alive(existing_pid) or not _is_omatokens_web_process(existing_pid):
+        return False
+    if _process_token_path(existing_pid) != TOKEN_PATH.resolve():
+        return False
+    if not _verify_local_listener_owner(host, port, expected_pid=existing_pid, require_owner=True):
+        return False
+    if _probe_liveness_endpoint_status(host, port, expected_pid=existing_pid) != "legacy":
+        return False
+    if _is_systemd_unit_pid(existing_pid):
+        if not allow_systemd_restart:
+            return False
+        try:
+            res = subprocess.run(["systemctl", "--user", "restart", "omarchy-tokens-web.service"], capture_output=True, timeout=5.0, check=False)
+            if res.returncode != 0:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if _is_server_healthy(host, port, token or _ACTIVE_TOKEN):
+                return True
+            time.sleep(0.1)
+        return _is_server_healthy(host, port, token or _ACTIVE_TOKEN)
+    if not _signal_web_server(existing_pid, signal.SIGTERM):
+        return False
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and _is_pid_alive(existing_pid):
+        time.sleep(0.05)
+    return False
 
 
 def _read_pid_file() -> tuple[int, int]:
@@ -3894,13 +4177,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.open:
         if not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN):
-            command = [sys.executable, str(SCRIPT_PATH), "--host", args.host, "--port", str(args.port)]
-            if args.token_file:
-                command.extend(["--token-file", str(TOKEN_PATH)])
-            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN):
-                time.sleep(0.1)
+            if not _replace_legacy_server_if_needed(args.host, args.port, _ACTIVE_TOKEN):
+                command = [sys.executable, str(SCRIPT_PATH), "--host", args.host, "--port", str(args.port)]
+                if args.token_file:
+                    command.extend(["--token-file", str(TOKEN_PATH)])
+                proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN, expected_pid=proc.pid):
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.1)
         if not _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN):
             return 1
         subprocess.Popen(["xdg-open", f"http://{args.host}:{args.port}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3915,9 +4201,11 @@ def main(argv: list[str] | None = None) -> int:
         existing_pid, existing_port = _read_pid_file()
         if existing_pid and _is_pid_alive(existing_pid):
             check_port = existing_port or args.port
-            if _is_server_healthy(args.host, check_port, _ACTIVE_TOKEN):
+            if _is_server_healthy(args.host, check_port, _ACTIVE_TOKEN, expected_pid=existing_pid):
                 print(f"omatokens-web: already running (pid={existing_pid}, url=http://{args.host}:{check_port})")
                 return 0
+            if check_port == args.port:
+                _replace_legacy_server_if_needed(args.host, args.port, _ACTIVE_TOKEN, allow_systemd_restart=False)
 
         try:
             ThreadingHTTPServer.allow_reuse_address = True
@@ -3926,7 +4214,7 @@ def main(argv: list[str] | None = None) -> int:
             server = ThreadingHTTPServer((args.host, args.port), AnalyticsHandler)
             server.auth_token = _ACTIVE_TOKEN
         except OSError as exc:
-            if _is_server_healthy(args.host, args.port):
+            if _is_server_healthy(args.host, args.port, _ACTIVE_TOKEN):
                 print(f"omatokens-web: already healthy at http://{args.host}:{args.port}")
                 return 0
             print(f"omatokens-web: failed to bind {args.host}:{args.port}: {exc}", file=sys.stderr)
