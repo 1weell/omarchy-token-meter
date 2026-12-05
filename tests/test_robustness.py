@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -24,6 +25,32 @@ web = load_script("omatokens-web")
 
 
 class RobustnessTests(unittest.TestCase):
+    def test_quota_api_lists_configured_tiers_and_only_explicit_usd_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "tokens.db"
+            limits = [
+                {"label": "5h window", "percent": 0.1, "capacityUsd": 12.5},
+                {"label": "Weekly (7-day)", "percent": 0.1, "remainingUsd": 100},
+            ]
+            with mock.patch.object(core, "DATA_DIR", root), mock.patch.object(core, "DB_PATH", path):
+                conn = core.get_db()
+                try:
+                    conn.execute(
+                        "INSERT INTO account_limits (provider,account,limits_json,updated_ts,tier,tier_source) VALUES (?,?,?,?,?,?)",
+                        ("codex", "acct", json.dumps(limits), 100, "Business", "auth"),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            cfg = {"account_tiers": {"agy:configured": "Pro"}}
+            with mock.patch.object(web, "TOKENS_DB_PATH", path), mock.patch.object(web, "_load_config_ro", return_value=cfg), mock.patch.object(web.CORE, "configured_accounts", return_value=[("agy", "configured")]):
+                result = web.api_quota_history({})
+            tiers = {row["account"]: row["tier"] for row in result["accounts"]}
+            self.assertEqual(tiers, {"acct": "Business", "configured": "Pro"})
+            reported = result["capacity_history"]["reported"]
+            self.assertEqual([(row["window"], row["capacity_usd"]) for row in reported], [("5h", 12.5)])
+
     def test_static_mjs_is_served_as_javascript(self):
         self.assertEqual(
             web._static_content_type(Path("refresh.mjs")),
@@ -106,6 +133,7 @@ class RobustnessTests(unittest.TestCase):
                                     "name": "Weekly Limit Remaining",
                                     "window": "weekly",
                                     "remaining_fraction": 0.4649,
+                                    "capacity_usd": 18.5,
                                     "reset_time": "2026-12-08T08:43:54Z",
                                 },
                                 {
@@ -138,6 +166,7 @@ class RobustnessTests(unittest.TestCase):
             ["Gemini weekly", "Gemini 5-hour", "Claude + GPT weekly"],
         )
         self.assertAlmostEqual(parsed[0]["percent"], 0.5351, places=4)
+        self.assertEqual(parsed[0]["capacityUsd"], 18.5)
         self.assertEqual(parsed[0]["resetsAt"], "2026-12-08T08:43:54Z")
         self.assertEqual(parsed[2]["resetsAt"], "")
 

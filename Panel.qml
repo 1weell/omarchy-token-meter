@@ -1915,6 +1915,14 @@ Panel {
                           }
                           Text {
                             textFormat: Text.PlainText
+                            text: accountEntry.modelData.tier || "Desconhecido"
+                            color: root.dim
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.caption
+                            elide: Text.ElideRight
+                          }
+                          Text {
+                            textFormat: Text.PlainText
                             text: accountEntry.modelData.active ? "ativa" : "trocar"
                             color: accountMouse.containsMouse ? root.foreground : root.accent
                             font.family: root.fontFamily

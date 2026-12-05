@@ -177,6 +177,14 @@ const PAIRS = [
   ["Est. API-Equiv Budget", "Orçamento equiv. API est."],
   ["Token equivalence by model tier", "Equivalência em tokens por tier de modelo"],
   ["Based on remaining API-equivalent budget (blended cache/IO)", "Com base no orçamento equiv. API restante (média com cache/IO)"],
+  ["Unknown", "Desconhecido"], ["Quota cost estimates", "Estimativas de custo da cota"],
+  ["Estimated API-equivalent capacity", "Capacidade equivalente de API estimada"], ["Observed quota usage", "Uso de cota observado"],
+  ["Reported capacity", "Capacidade reportada"], ["Reported USD unavailable", "USD reportado indisponível"], ["Last sample", "Última amostra"], ["windows", "janelas"], ["Windows", "Janelas"],
+  ["No estimate data for this window", "Sem estimativa para esta janela"], ["No configured accounts", "Nenhuma conta configurada"],
+  ["Historical weekly comparison", "Comparação histórica semanal"], ["No weekly history available", "Sem histórico semanal disponível"],
+  ["Week", "Semana"], ["Tier", "Tier"], ["Historical tier", "Tier histórico"], ["Bucket", "Faixa"], ["Window", "Janela"], ["Quota burn", "Consumo de cota"], ["Change", "Variação"], ["Legacy", "Legado"],
+  ["Estimates use locally sampled API-equivalent cost divided by quota burned. Workload affects estimates; compare only matching pricing, bucket, tier, and similar workload.", "Estimativas usam custo local amostrado equivalente à API dividido pela cota consumida. A carga afeta os valores; compare apenas preços, faixas e tiers iguais, com cargas semelhantes."],
+  ["Estimated values are local API-equivalent estimates; reported capacity is provider-reported data.", "Valores estimados são equivalentes locais de API; capacidade reportada vem do provedor."],
   ["equiv.", "equiv."],
 ];
 

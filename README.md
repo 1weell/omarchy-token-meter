@@ -68,6 +68,7 @@ The dashboard is owner-only and bound to `127.0.0.1:8765`. Its random access tok
 - **Model Efficiency & Pareto Frontier**: Computes empirical Value Score v3:
   $$\text{Value Score} = 35\% \times \text{Price Score} + 25\% \times \text{Quota Score} + 40\% \times \text{Quality Score}$$
 - **Quota Health & History**: Real-time quota headroom with expiration forecasts and legacy label suppression.
+- **Account Tiers & Quota Capacity**: See the tier for each configured account and any provider-reported USD capacity for the 5-hour and weekly windows. Missing tiers and dollar amounts are marked explicitly. The dashboard groups API-equivalent estimates by UTC week, account, observed tier, and model bucket. It divides tracked usage at the current versioned API rates by the quota fraction consumed within the same reset cycle. Workload, cache hits, and incomplete local records affect the result. Legacy estimates are labeled, and the dashboard shows repeatable week-to-week changes only where the underlying observations are comparable.
 - **Data Export**: Sanitized, injection-safe CSV and JSON exports with privacy masking support (`anonymize=1`).
 
 ---

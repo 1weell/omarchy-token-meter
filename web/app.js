@@ -63,6 +63,7 @@ const state = {
   quotaSort: "used", // used | reset | pace | eta | account
   quotaGroupByAccount: false,
   quotaAccountsCollapsed: false,
+  quotaCapacityHistoryOpen: false,
   privacy: localStorage.getItem("omatokens_privacy") !== "off",
   revealed: new Set(),
   heatmapMetric: "tokens", // tokens | cost | model
@@ -2898,6 +2899,47 @@ function renderQuotas(data) {
 
   const allSt = baseBuckets.map(st);
   const nExp = allSt.filter((x) => x.expired).length, nLive = baseBuckets.length - nExp;
+  const capacity = data.capacity_history || {};
+  const capacitySeries = capacity.series || [];
+  const capacityReported = capacity.reported || [];
+  const usd = (value) => value == null || !Number.isFinite(Number(value)) ? "—" : `US$ ${Number(value).toFixed(2)}`;
+  const unknownTier = T("Unknown");
+  const configuredAccounts = data.accounts || [];
+  const capacitySeriesFor = (account, window) => capacitySeries
+    .filter((item) => item.provider === account.provider && item.account === account.account && item.window === window);
+  const lastCapacityPoint = (series) => (series.weeks || []).at(-1);
+  const estimateRows = configuredAccounts.map((account) => {
+    const rowFor = (window) => {
+      const series = capacitySeriesFor(account, window);
+      const reported = capacityReported.filter((item) => item.provider === account.provider && item.account === account.account && item.window === window);
+      const seriesRows = series.length ? series.map((item) => {
+        const latest = lastCapacityPoint(item);
+        const tier = item.tier || unknownTier;
+        const bucket = item.label || (window === "5h" ? T("5h") : T("Weekly"));
+        const burn = latest?.observed_burn;
+        return `<div class="quota-capacity-series"><div class="quota-capacity-window-head"><strong>${esc(bucket)}</strong><span class="badge badge-muted">${esc(tier)}</span></div>
+          <div class="quota-capacity-values"><span>${T("Estimated API-equivalent capacity")}: <strong>${usd(latest?.estimated_usd)}</strong></span>
+          <span>${T("Observed quota usage")}: <strong>${usd(latest?.observed_usage_usd)}</strong></span>
+          <span>${T("Quota burn")}: <strong>${burn == null ? "—" : `${(Number(burn) * 100).toFixed(1)}%`}</strong></span>
+          <small>${T("Last sample")}: ${esc(latest?.week || "—")} · ${Number(latest?.windows || 0)} ${T("Windows")}</small></div></div>`;
+      }).join("") : `<div class="empty-state">${T("No estimate data for this window")}</div>`;
+      const reportedRows = reported.length
+        ? reported.map((item) => `<div class="quota-capacity-reported"><span>${T("Reported capacity")} · ${esc(item.label || item.tier || T("Reported"))}: <strong>${usd(item.capacity_usd)}</strong> <span class="badge badge-cyan">${T("Reported")}</span></div>`).join("")
+        : `<div class="quota-capacity-reported tt-muted">${T("Reported USD unavailable")}</div>`;
+      return `<div class="quota-capacity-window"><div class="quota-capacity-window-head"><strong>${window === "5h" ? T("5h") : T("Weekly")}</strong></div>
+        ${seriesRows}${reportedRows}</div>`;
+    };
+    return `<article class="quota-capacity-account"><div class="quota-capacity-account-head"><strong>${esc(account.provider_name || account.provider)} · ${acctHtml(account.account)}</strong><span class="badge badge-muted">${esc(account.tier || unknownTier)}</span></div><div class="quota-capacity-windows">${rowFor("5h")}${rowFor("weekly")}</div></article>`;
+  }).join("");
+  const historyWindows = ["5h", "weekly"];
+  const capacityHistoryRows = configuredAccounts.flatMap((account) => historyWindows.flatMap((window) => capacitySeriesFor(account, window).flatMap((series) =>
+    (series.weeks || []).map((point) => ({ account, window, series, point }))
+  )));
+  const capacityHistory = capacityHistoryRows.length ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>${T("Account")}</th><th>${T("Window")}</th><th>${T("Bucket")}</th><th>${T("Historical tier")}</th><th>${T("Week")}</th><th>${T("Estimated API-equivalent capacity")}</th><th>${T("Observed quota usage")}</th><th>${T("Quota burn")}</th><th>${T("Windows")}</th><th>${T("Change")}</th></tr></thead><tbody>${capacityHistoryRows.map(({ account, window, series, point }) => `<tr><td>${esc(account.provider_name || account.provider)} · ${acctHtml(account.account)}</td><td>${window === "5h" ? T("5h") : T("Weekly")}</td><td>${esc(series.label || "—")}</td><td>${esc(series.tier || unknownTier)}</td><td>${esc(point.week || "—")}${point.legacy ? ` <span class="badge badge-muted">${T("Legacy")}</span>` : ""}</td><td>${usd(point.estimated_usd)}</td><td>${usd(point.observed_usage_usd)}</td><td>${point.observed_burn == null ? "—" : `${(Number(point.observed_burn) * 100).toFixed(1)}%`}</td><td>${Number(point.windows || 0)}</td><td>${point.change_pct == null ? "—" : `${Number(point.change_pct) > 0 ? "+" : ""}${Number(point.change_pct).toFixed(1)}%`}</td></tr>`).join("")}</tbody></table></div>` : "";
+  const capacityPanel = `<section class="card quota-capacity-panel"><div class="card-header"><div><h2 class="card-title">${T("Quota cost estimates")}</h2><div class="card-sub">${T("Estimates use locally sampled API-equivalent cost divided by quota burned. Workload affects estimates; compare only matching pricing, bucket, tier, and similar workload.")}</div></div><span class="badge badge-amber">${T("Estimates")}</span></div>
+    ${configuredAccounts.length ? `<div class="quota-capacity-grid">${estimateRows}</div>` : `<div class="empty-state">${T("No configured accounts")}</div>`}
+    ${capacityHistory ? `<details class="quota-capacity-history" ${state.quotaCapacityHistoryOpen ? "open" : ""}><summary>${T("Historical weekly comparison")}</summary>${capacityHistory}</details>` : `<div class="empty-state">${T("No weekly history available")}</div>`}
+    <p class="card-sub quota-capacity-note">${T("Estimated values are local API-equivalent estimates; reported capacity is provider-reported data.")}</p></section>`;
   const worst = baseBuckets.filter((b, i) => !allSt[i].expired).sort((a, c) => c.current - a.current)[0];
   const upcomingResets = baseBuckets
     .map((b, i) => ({ b, S: allSt[i] }))
@@ -2966,7 +3008,10 @@ function renderQuotas(data) {
     </div>
   </section>`;
 
-  el.contentRoot.innerHTML = priorityHtml + summaryHtml + resetsStripHtml + toolbarHtml + `<div id="qDynamicBody"></div>`;
+  el.contentRoot.innerHTML = priorityHtml + summaryHtml + resetsStripHtml + capacityPanel + toolbarHtml + `<div id="qDynamicBody"></div>`;
+  el.contentRoot.querySelector(".quota-capacity-history")?.addEventListener("toggle", (event) => {
+    state.quotaCapacityHistoryOpen = event.currentTarget.open;
+  });
 
   const renderDynamicBody = () => {
     const q = (state.quotaSearch || "").trim().toLowerCase();
@@ -3001,7 +3046,7 @@ function renderQuotas(data) {
         }).join("");
         return `<div class="card quota-acct-card">
           <div class="quota-acct-head">
-            <div><div class="card-title" style="font-size:13px">${esc(a.provider_name || a.provider)} ${a.tier ? `<span class="badge ${tierCls}"${tierTitle}>${esc(a.tier)}</span>` : ""}</div>
+            <div><div class="card-title" style="font-size:13px">${esc(a.provider_name || a.provider)} <span class="badge ${a.tier ? tierCls : "badge-muted"}"${tierTitle}>${esc(a.tier || unknownTier)}</span>${a.tier_source || a.tiersource ? ` <span class="badge badge-muted">${esc(a.tier_source || a.tiersource)}</span>` : ""}</div>
             <div class="card-sub mono">${acctHtml(a.account)}${updStr}</div></div>
             <div style="display:flex;gap:4px;align-items:center">${balStr}${a.is_active ? `<span class="badge badge-emerald">${T("ACTIVE")}</span>` : `<span class="badge badge-muted">${T("Inactive")}</span>`}</div>
           </div>

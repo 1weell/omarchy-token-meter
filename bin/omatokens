@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 HOME = Path.home()
 XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
@@ -394,34 +394,95 @@ def get_db() -> sqlite3.Connection:
         );
         """
     )
-    try:
-        conn.execute("ALTER TABLE quota_snapshots ADD COLUMN seen_ts INTEGER")
-    except sqlite3.OperationalError:
-        pass  # column already exists
-    try:
-        conn.execute("ALTER TABLE account_limits ADD COLUMN tier TEXT NOT NULL DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass  # column already exists
+    for table, column, declaration in (
+        ("quota_snapshots", "seen_ts", "INTEGER"),
+        ("quota_snapshots", "tier", "TEXT"),
+        ("quota_snapshots", "source_ts", "INTEGER"),
+        ("account_limits", "tier", "TEXT NOT NULL DEFAULT ''"),
+        ("account_limits", "tier_source", "TEXT NOT NULL DEFAULT ''"),
+        ("samples", "synthetic", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
     _migrate_watermarks_if_needed(conn)
     _seed_account_limits_if_empty(conn)
     return conn
 
 
-def _decode_jwt_email(token: str) -> str | None:
+def _decode_jwt_payload(token: str) -> dict[str, Any]:
+    if not isinstance(token, str):
+        return {}
     try:
-        parts = token.split(".")
-        if len(parts) < 2:
-            return None
-        payload = parts[1]
-        payload += "=" * (-len(payload) % 4)
-        data = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
-        for k in ("email", "preferred_username", "sub"):
-            val = data.get(k)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    except Exception:
-        pass
+        payload = token.split(".")[1]
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return data if isinstance(data, dict) else {}
+    except (IndexError, TypeError, ValueError):
+        return {}
+
+
+def _decode_jwt_email(token: str) -> str | None:
+    data = _decode_jwt_payload(token)
+    for key in ("email", "preferred_username", "sub"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     return None
+
+
+def _account_alias(provider: str, account: str, cfg: dict[str, Any]) -> str:
+    aliases = cfg.get("account_aliases") or {}
+    return str(aliases.get(f"{provider}:{account}", aliases.get(account, account)))
+
+
+def configured_accounts(cfg: dict[str, Any]) -> set[tuple[str, str]]:
+    try:
+        path = HOME / ".local/share/omarchy-tokens/switch-accounts.json"
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(rows, list) or len(rows) > 200:
+        return set()
+    return {
+        (row["provider"], _account_alias(row["provider"], row["email"], cfg))
+        for row in rows
+        if isinstance(row, dict) and row.get("provider") in ("agy", "codex")
+        and isinstance(row.get("email"), str) and 0 < len(row["email"]) <= 256
+    }
+
+
+def configured_tier(provider: str, account: str, cfg: dict[str, Any]) -> str:
+    tiers = cfg.get("account_tiers") or {}
+    if not isinstance(tiers, dict):
+        return ""
+    tier = tiers.get(f"{provider}:{account}") or tiers.get(account)
+    if isinstance(tier, str) and tier.strip():
+        return tier.strip()
+    for key, value in tiers.items():
+        scope, sep, raw = key.partition(":")
+        if sep and scope != provider:
+            continue
+        if _account_alias(provider, raw if sep else key, cfg) == account and isinstance(value, str):
+            return value.strip()
+    return ""
+
+
+def active_codex_tier(account: str, cfg: dict[str, Any]) -> str:
+    try:
+        data = json.loads((HOME / ".codex/auth.json").read_text(encoding="utf-8"))
+        token = data["tokens"]["id_token"]
+        email = _decode_jwt_email(token)
+        if not email or _account_alias("codex", email, cfg).casefold() != account.casefold():
+            return ""
+        code = _decode_jwt_payload(token)["https://api.openai.com/auth"]["chatgpt_plan_type"]
+    except (OSError, IndexError, KeyError, TypeError, ValueError):
+        return ""
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9_-]{1,40}", code):
+        return ""
+    return {"team": "Business", "edu": "Edu"}.get(code, code.replace("_", " ").title())
 
 
 def _read_agy_keyring_email() -> str | None:
@@ -453,7 +514,6 @@ def _read_agy_keyring_email() -> str | None:
 
 
 def detect_active_account(provider: str, cfg: dict[str, Any], conn: sqlite3.Connection | None = None) -> str:
-    aliases = cfg.get("account_aliases") or {}
     raw_acct = "default"
 
     if provider in ("antigravity", "agy"):
@@ -503,7 +563,7 @@ def detect_active_account(provider: str, cfg: dict[str, Any], conn: sqlite3.Conn
     elif provider == "openrouter":
         raw_acct = "Prepaid"
 
-    return str(aliases.get(f"{provider}:{raw_acct}", aliases.get(raw_acct, raw_acct)))
+    return _account_alias(provider, raw_acct, cfg)
 
 
 def _find_agy_bin() -> str | None:
@@ -514,6 +574,13 @@ def _find_agy_bin() -> str | None:
     if fallback.is_file() and os.access(fallback, os.X_OK):
         return str(fallback)
     return None
+
+
+def _explicit_capacity_usd(bucket: dict[str, Any]) -> dict[str, Any]:
+    capacity = bucket.get("capacityUsd", bucket.get("capacity_usd"))
+    if type(capacity) in (int, float) and 0 <= capacity < math.inf:
+        return {"capacityUsd": capacity}
+    return {}
 
 
 def _parse_agy_usage_limits(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -566,6 +633,7 @@ def _parse_agy_usage_limits(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 "title": label,
                 "percent": round(max(0.0, min(1.0, 1.0 - remaining)), 4),
                 "resetsAt": resets_at,
+                **_explicit_capacity_usd(bucket),
             })
     return limits
 
@@ -800,7 +868,7 @@ def _latest_codex_session_limits() -> tuple[list[dict[str, Any]], int]:
                     label = f"{int(win_min // 60)}h window" if win_min < 1440 else f"{int(win_min // 1440)}d window"
                 else:
                     label = default_label
-                entry: dict[str, Any] = {"label": label, "percent": pct}
+                entry: dict[str, Any] = {"label": label, "percent": pct, **_explicit_capacity_usd(bucket)}
                 ra = bucket.get("resets_at")
                 if isinstance(ra, (int, float)) and ra > 0:
                     entry["resetsAt"] = dt.datetime.fromtimestamp(float(ra), tz=dt.timezone.utc).isoformat()
@@ -823,6 +891,10 @@ def _read_codex_limits_with_ts() -> tuple[list[dict[str, Any]], int]:
 
 
 def read_limits_for_provider(pid: str, switch_ms: int = 0, active_account: str = "") -> list[dict[str, Any]]:
+    return _read_limits_with_ts(pid, switch_ms, active_account)[0]
+
+
+def _read_limits_with_ts(pid: str, switch_ms: int = 0, active_account: str = "") -> tuple[list[dict[str, Any]], int]:
     if pid == "agy":
         # Prefer antigravity-limits.json when fresh (<= 30 min), matching the active
         # account (when recorded), and generated at or after the last detected agy account switch.
@@ -849,13 +921,13 @@ def read_limits_for_provider(pid: str, switch_ms: int = 0, active_account: str =
         ag_fresh = bool(ag_lims and acct_ok and (now_ms - ag_ts) <= 30 * 60 * 1000 and ag_ts >= switch_ms)
         agy_fresh = bool(agy_lims and agy_ts >= switch_ms)
         if ag_fresh:
-            return ag_lims
+            return ag_lims, ag_ts if active_account and ag_acct else 0
         if agy_fresh:
-            return agy_lims
-        return []
+            return agy_lims, 0
+        return [], 0
     if pid == "codex":
-        return _read_codex_limits_with_ts()[0]
-    return []
+        return _read_codex_limits_with_ts()
+    return [], 0
 
 
 def read_usage_files() -> dict[str, dict[str, Any]]:
@@ -885,7 +957,6 @@ def read_usage_files() -> dict[str, dict[str, Any]]:
             out["agy"] = {
                 "id": "agy",
                 "name": "Antigravity (AGY)",
-                "tierLabel": "Pro",
                 "recentDays": best_scan.get("recentDays") or [],
                 "modelUsage": best_scan.get("modelUsage") or {},
                 "todayTotalTokens": best_scan.get("todayTotalTokens") or 0,
@@ -899,13 +970,18 @@ def read_usage_files() -> dict[str, dict[str, Any]]:
             out["agy"]["limits"] = rich_lims
     if "codex" in out:
         codex_lims, codex_ts = _read_codex_limits_with_ts()
-        cur_ts = int(out["codex"].get("limitsFetchedAt") or 0)
+        codex_usage = out["codex"]
+        cur_ts = int(codex_usage.get("limitsFetchedAt") or 0)
+        now_ms = int(time.time() * 1000)
+        native_fresh = bool(codex_usage.get("limits") and not codex_usage.get("limitsStale")
+                            and now_ms - 30 * 60 * 1000 <= cur_ts <= now_ms + 5000)
         if cur_ts <= 0:
-            cur_ts = int(_parse_iso_timestamp(out["codex"].get("updatedAt")) * 1000)
-        if codex_lims and (not out["codex"].get("limits") or codex_ts > cur_ts):
-            out["codex"]["limits"] = codex_lims
-            out["codex"]["limitsFetchedAt"] = codex_ts
-            out["codex"]["limitsStale"] = False
+            cur_ts = (_parse_iso_timestamp(codex_usage.get("updatedAt")) or 0) * 1000
+        if codex_lims and not native_fresh and (not codex_usage.get("limits") or codex_ts > cur_ts):
+            codex_usage["limits"] = codex_lims
+            codex_usage["limitsFetchedAt"] = codex_ts
+            codex_usage["limitsStale"] = False
+            codex_usage["_limits_from_global_cache"] = True
 
     if "agy" in out and "antigravity" in out:
         if out["agy"].get("modelUsage"):
@@ -1049,8 +1125,8 @@ def _seed_today_agy_samples(
                 """
                 INSERT INTO samples (
                     ts, date, hour, provider, account, model,
-                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens
-                ) VALUES (?, ?, ?, 'agy', ?, ?, ?, ?, ?, ?, ?)
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, synthetic
+                ) VALUES (?, ?, ?, 'agy', ?, ?, ?, ?, ?, ?, ?, 1)
                 """,
                 (bt, today_s, hr, acct, str(top_model), si, so, scr, scc, part),
             )
@@ -1195,8 +1271,7 @@ def _normalize_model_name(name: str) -> str:
 
 
 def _apply_account_alias(provider: str, raw_acct: str, cfg: dict[str, Any]) -> str:
-    aliases = cfg.get("account_aliases") or {}
-    return str(aliases.get(f"{provider}:{raw_acct}", aliases.get(raw_acct, raw_acct)))
+    return _account_alias(provider, raw_acct, cfg)
 
 
 _MODEL_SELECTION_RE = re.compile(
@@ -1484,7 +1559,8 @@ def _normalize_quota_label(label: str) -> str:
     return clean
 
 
-def _record_quota_snapshots(conn: sqlite3.Connection, now_ts: int, pid: str, acct: str, limits: list[dict[str, Any]], cum_tokens: int) -> None:
+def _record_quota_snapshots(conn: sqlite3.Connection, now_ts: int, pid: str, acct: str, limits: list[dict[str, Any]], cum_tokens: int,
+                            tier: str = "", source_ts: int = 0) -> None:
     # AGY: generic "Session (5-hour)"/"Weekly (7-day)" labels duplicate the
     # Claude+GPT bucket; skip them when per-family buckets are present.
     _has_family = pid == "agy" and any(
@@ -1499,12 +1575,18 @@ def _record_quota_snapshots(conn: sqlite3.Connection, now_ts: int, pid: str, acc
             continue
         if _has_family and label in ("Session (5-hour)", "Weekly (7-day)"):
             continue
-        pct = float(lim.get("percent") or 0.0)
+        try:
+            pct = float(lim.get("percent"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= pct <= 1:
+            continue
         resets_at = str(lim.get("resetsAt") or "")
         if _parse_quota_reset_timestamp(resets_at) is None:
             resets_at = ""
         last = conn.execute(
-            "SELECT id, percent, cum_tokens, resets_at FROM quota_snapshots WHERE provider=? AND account=? AND label=? ORDER BY ts DESC LIMIT 1",
+            "SELECT id, percent, cum_tokens, resets_at, tier, source_ts FROM quota_snapshots "
+            "WHERE provider=? AND account=? AND label=? ORDER BY ts DESC, id DESC LIMIT 1",
             (pid, acct, label),
         ).fetchone()
         if (
@@ -1512,10 +1594,13 @@ def _record_quota_snapshots(conn: sqlite3.Connection, now_ts: int, pid: str, acc
             or abs(last["percent"] - pct) >= 0.0005
             or abs(last["cum_tokens"] - cum_tokens) >= 100000
             or str(last["resets_at"] or "") != resets_at
+            or last["tier"] != tier
+            or last["source_ts"] != source_ts
         ):
             conn.execute(
-                "INSERT INTO quota_snapshots (ts, provider, account, label, percent, resets_at, cum_tokens, seen_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (now_ts, pid, acct, label, pct, resets_at, cum_tokens, now_ts),
+                "INSERT INTO quota_snapshots (ts, provider, account, label, percent, resets_at, cum_tokens, seen_ts, tier, source_ts) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (now_ts, pid, acct, label, pct, resets_at, cum_tokens, now_ts, tier, source_ts),
             )
         else:
             # unchanged value: heartbeat so readers know the collector still sees it
@@ -1586,28 +1671,50 @@ def sync_once(
             for pid, data in usage_map.items():
                 acct = detect_active_account(pid, cfg, conn)
                 name = str(data.get("name") or pid)
-                tier = str(data.get("tierLabel") or "")
                 bal = data.get("balance") if isinstance(data.get("balance"), dict) else {}
                 limits = data.get("limits") if isinstance(data.get("limits"), list) else []
+                tier_observed = str(data.get("tierLabel") or "").strip()
+                tier_source = "provider" if tier_observed else ""
+                source_ts = 0
 
-                if pid == "agy":
+                if pid in ("agy", "codex"):
                     prev_row = conn.execute(
-                        "SELECT active_account FROM provider_meta WHERE provider='agy'"
+                        "SELECT active_account FROM provider_meta WHERE provider=?", (pid,)
                     ).fetchone()
-                    sw_row = conn.execute(
-                        "SELECT v FROM meta_kv WHERE k='agy_account_switch_ms'"
-                    ).fetchone()
+                    switch_key = f"{pid}_account_switch_ms"
+                    sw_row = conn.execute("SELECT v FROM meta_kv WHERE k=?", (switch_key,)).fetchone()
                     switch_ms = int(float(sw_row["v"])) if sw_row else 0
                     prev_acct = str(prev_row["active_account"]) if prev_row else ""
-                    if prev_acct and prev_acct != "default" and acct != prev_acct:
+                    if prev_acct and acct != prev_acct:
                         switch_ms = int(time.time() * 1000)
                         conn.execute(
-                            "INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('agy_account_switch_ms', ?)",
-                            (str(switch_ms),),
+                            "INSERT OR REPLACE INTO meta_kv (k, v) VALUES (?, ?)",
+                            (switch_key, str(switch_ms)),
                         )
-                        limits = read_limits_for_provider("agy", switch_ms=switch_ms, active_account=acct)
+                    fetched_ms = int(data.get("limitsFetchedAt") or 0)
+                    metadata_ms = (_parse_iso_timestamp(data.get("updatedAt")) or 0) * 1000
+                    if pid == "agy":
+                        limits, fetched_ms = _read_limits_with_ts(pid, switch_ms, acct)
+                        if not 0 < metadata_ms <= (now_ts + 5) * 1000 or metadata_ms < switch_ms or now_ts - metadata_ms // 1000 > 1800:
+                            tier_observed = tier_source = ""
                     else:
-                        limits = read_limits_for_provider("agy", switch_ms=switch_ms, active_account=acct)
+                        tier_observed = active_codex_tier(acct, cfg)
+                        tier_source = "auth" if tier_observed else ""
+                        if fetched_ms < switch_ms:
+                            limits = []
+                        if data.get("_limits_from_global_cache") or data.get("limitsStale"):
+                            fetched_ms = 0
+                    if acct != "default" and 0 < fetched_ms <= (now_ts + 5) * 1000 and fetched_ms >= switch_ms:
+                        source_ts = fetched_ms // 1000
+
+                saved = conn.execute(
+                    "SELECT tier, tier_source FROM account_limits WHERE provider=? AND account=?", (pid, acct)
+                ).fetchone()
+                previous_tier = str(saved["tier"] or "") if saved else ""
+                tier = tier_observed or previous_tier
+                snapshot_tier = configured_tier(pid, acct, cfg) or tier_observed
+                if saved and saved["tier_source"] in ("auth", "provider") and not snapshot_tier:
+                    snapshot_tier = previous_tier
 
                 conn.execute(
                     """
@@ -1642,13 +1749,19 @@ def sync_once(
                         )
 
                 if limits:
-                    _record_quota_snapshots(conn, now_ts, pid, acct, limits, cum_tokens_all)
+                    _record_quota_snapshots(conn, now_ts, pid, acct, limits, cum_tokens_all, snapshot_tier, source_ts)
+                if limits or tier_observed:
                     conn.execute(
                         """
-                        INSERT OR REPLACE INTO account_limits (provider, account, limits_json, updated_ts, tier)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT INTO account_limits (provider, account, limits_json, updated_ts, tier, tier_source)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(provider, account) DO UPDATE SET
+                            limits_json = CASE WHEN excluded.limits_json != '[]' THEN excluded.limits_json ELSE account_limits.limits_json END,
+                            updated_ts = CASE WHEN excluded.limits_json != '[]' THEN excluded.updated_ts ELSE account_limits.updated_ts END,
+                            tier = CASE WHEN excluded.tier != '' THEN excluded.tier ELSE account_limits.tier END,
+                            tier_source = CASE WHEN excluded.tier != '' THEN excluded.tier_source ELSE account_limits.tier_source END
                         """,
-                        (pid, acct, json.dumps(limits), now_ts, tier),
+                        (pid, acct, json.dumps(limits), now_ts if limits else 0, tier_observed, tier_source),
                     )
 
                 provider_wm_count = conn.execute(

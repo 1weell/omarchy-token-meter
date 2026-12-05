@@ -21,6 +21,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -332,18 +333,20 @@ def _allowed_origins(port: int) -> set[str]:
     return {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}
 
 
-def _load_omatokens_module() -> Any:
-    loader = importlib.machinery.SourceFileLoader("omatokens_core", str(BIN_OMATOKENS))
-    spec = importlib.util.spec_from_loader("omatokens_core", loader)
+def _load_local_module(name: str, path: Path) -> Any:
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load {BIN_OMATOKENS}")
+        raise RuntimeError(f"Failed to load {path}")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-CORE = _load_omatokens_module()
-VERSION: str = getattr(CORE, "VERSION", "1.1.0")
+CORE = _load_local_module("omatokens_core", BIN_OMATOKENS)
+QUOTA_CAPACITY = _load_local_module("omatokens_quota_capacity", SCRIPT_PATH.with_name("quota_capacity.py"))
+VERSION: str = CORE.VERSION
 TOKENS_DB_PATH: Path = Path(getattr(CORE, "DB_PATH", DATA_DIR / "tokens.db"))
 CONFIG_PATH: Path = Path(getattr(CORE, "CONFIG_PATH", HOME / ".config" / "omarchy-tokens" / "config.json"))
 
@@ -928,14 +931,16 @@ def api_filters() -> dict[str, Any]:
                UNION SELECT provider, account FROM account_limits
                ORDER BY provider, account"""
         ).fetchall()
-        providers = sorted({str(r["provider"]) for r in acct_rows})
+        account_keys = {(str(r["provider"]), str(r["account"])) for r in acct_rows}
+        account_keys.update(CORE.configured_accounts(cfg))
+        providers = sorted({provider for provider, _ in account_keys})
         accounts = [
             {
-                "provider": str(r["provider"]),
-                "account": str(r["account"]),
-                "alias": str(aliases.get(f"{r['provider']}:{r['account']}", "")),
+                "provider": provider,
+                "account": account,
+                "alias": str(aliases.get(f"{provider}:{account}", "")),
             }
-            for r in acct_rows
+            for provider, account in sorted(account_keys)
         ]
         models = [
             str(r[0])
@@ -2498,27 +2503,31 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
         bucket_models: dict[tuple[str, str, str], list[str]] = {}
         current_labels: dict[tuple[str, str], set[str]] = {}
         accounts_map: dict[tuple[str, str], dict[str, Any]] = {}
-        acct_tiers = (_load_config_ro().get("account_tiers") or {})
+        config = _load_config_ro()
+        reported: dict[tuple[str, str, str], dict[str, Any]] = {}
+        include_capacity = q.get("latest") != "1"
 
-        def _resolve_tier(prov_s: str, acct_s: str, al_tier: str, is_active: bool) -> str:
-            pm = pm_map.get(prov_s, {})
-            return str(
-                acct_tiers.get(f"{prov_s}:{acct_s}")
-                or acct_tiers.get(acct_s)
-                or al_tier
-                or (pm.get("tier") if is_active else "")
-                or ""
-            )
-
-        def _parse_limits_into(prov_s: str, acct_s: str, limits_raw: str, updated_ts: int, is_active: bool, al_tier: str = "") -> None:
+        def _parse_limits_into(
+            prov_s: str, acct_s: str, limits_raw: str, updated_ts: int, is_active: bool,
+            al_tier: str = "", tier_source: str = "",
+        ) -> None:
             pm = pm_map.get(prov_s, {})
             key = (prov_s, acct_s)
-            resolved_t = _resolve_tier(prov_s, acct_s, al_tier, is_active)
+            configured = CORE.configured_tier(prov_s, acct_s, config)
+            live = CORE.active_codex_tier(acct_s, config) if is_active and prov_s == "codex" else ""
+            resolved_t = configured or live or al_tier or (str(pm.get("tier") or "") if is_active else "")
+            if configured:
+                tier_source = "configured"
+            elif live:
+                tier_source = "auth"
+            elif resolved_t and not tier_source:
+                tier_source = "recorded"
             acc = accounts_map.setdefault(key, {
                 "provider": prov_s,
                 "provider_name": str(pm.get("name") or prov_s),
                 "account": acct_s,
                 "tier": resolved_t,
+                "tier_source": tier_source,
                 "is_active": is_active,
                 "updated_ts": updated_ts,
                 "balance_remaining": pm.get("balance_remaining") if is_active else None,
@@ -2531,6 +2540,7 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
             })
             if resolved_t and not acc.get("tier"):
                 acc["tier"] = resolved_t
+                acc["tier_source"] = tier_source
             if is_active:
                 acc["is_active"] = True
             if updated_ts > int(acc.get("updated_ts") or 0):
@@ -2539,6 +2549,8 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
                 lims = json.loads(limits_raw or "[]")
             except Exception:
                 lims = []
+            if not isinstance(lims, list):
+                return
             seen_models = {m["name"] for m in acc["plan_models"]}
             for lim in lims:
                 if not isinstance(lim, dict):
@@ -2547,6 +2559,20 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
                 if not raw_lbl:
                     continue
                 norm_lbl = CORE._normalize_quota_label(raw_lbl)
+                # Only an explicit USD-denominated full-window capacity qualifies.
+                # Balances, credits and remaining USD are different measurements.
+                capacity = lim.get("capacityUsd")
+                duration = CORE._quota_window_seconds(norm_lbl)
+                if (
+                    include_capacity and duration in (18000, 604800)
+                    and isinstance(capacity, (float, int)) and not isinstance(capacity, bool)
+                    and 0 <= capacity < math.inf
+                ):
+                    reported[(prov_s, acct_s, norm_lbl)] = {
+                        "provider": prov_s, "account": acct_s, "tier": resolved_t,
+                        "label": norm_lbl, "window": "5h" if duration == 18000 else "weekly",
+                        "capacity_usd": capacity, "observed_at": updated_ts,
+                    }
                 current_labels.setdefault(key, set()).add(norm_lbl)
                 if " · " in raw_lbl:
                     _, mod_part = raw_lbl.split(" · ", 1)
@@ -2561,10 +2587,13 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
                             acc["plan_models"].append({"name": mname, "bucket": norm_lbl})
 
         try:
-            try:
-                al_rows = conn.execute("SELECT provider, account, limits_json, updated_ts, COALESCE(tier, '') AS tier FROM account_limits").fetchall()
-            except sqlite3.OperationalError:
-                al_rows = conn.execute("SELECT provider, account, limits_json, updated_ts, '' AS tier FROM account_limits").fetchall()
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(account_limits)")}
+            tier_sql = "tier" if "tier" in columns else "''"
+            source_sql = "tier_source" if "tier_source" in columns else "''"
+            al_rows = conn.execute(
+                "SELECT provider, account, limits_json, updated_ts, "
+                f"{tier_sql} AS tier, {source_sql} AS tier_source FROM account_limits"
+            ).fetchall()
             for ar in al_rows:
                 p_s, a_s = str(ar["provider"]), str(ar["account"])
                 if provider and provider.lower() != "all" and p_s != provider:
@@ -2572,7 +2601,7 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
                 if account and account.lower() != "all" and a_s != account:
                     continue
                 pm_act = str(pm_map.get(p_s, {}).get("active_account") or "")
-                _parse_limits_into(p_s, a_s, str(ar["limits_json"] or "[]"), int(ar["updated_ts"] or 0), a_s == pm_act, str(ar["tier"] or ""))
+                _parse_limits_into(p_s, a_s, str(ar["limits_json"] or "[]"), int(ar["updated_ts"] or 0), a_s == pm_act, str(ar["tier"] or ""), str(ar["tier_source"] or ""))
         except sqlite3.OperationalError:
             pass
 
@@ -2582,8 +2611,16 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
                 continue
             if account and account.lower() != "all" and a_s != account:
                 continue
-            if (p_s, a_s) not in accounts_map and str(pm.get("limits_json") or "[]") != "[]":
+            if (p_s, a_s) not in accounts_map and (p_s in ("agy", "codex") or str(pm.get("limits_json") or "[]") != "[]"):
                 _parse_limits_into(p_s, a_s, str(pm.get("limits_json") or "[]"), now_ts, True)
+
+        for p_s, a_s in CORE.configured_accounts(config):
+            if provider and provider.lower() != "all" and p_s != provider:
+                continue
+            if account and account.lower() != "all" and a_s != account:
+                continue
+            if (p_s, a_s) not in accounts_map:
+                _parse_limits_into(p_s, a_s, "[]", 0, False)
 
         # 3. Observed used models per (provider, account) from daily_totals
         dt_sql = (
@@ -2855,7 +2892,7 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
                 best.pop("_key", None)
                 recommendations.append(best)
 
-        return {
+        payload = {
             "status": "ok",
             "hours": hours,
             "now_ts": now_ts,
@@ -2863,6 +2900,15 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
             "accounts": accounts_out,
             "recommendations": recommendations,
         }
+        if include_capacity:
+            capacity = QUOTA_CAPACITY.build_capacity_history(
+                conn, CORE, now_ts, accounts_out,
+                provider="" if provider.lower() == "all" else provider,
+                account="" if account.lower() == "all" else account,
+            )
+            capacity["reported"] = list(reported.values())
+            payload["capacity_history"] = capacity
+        return payload
     finally:
         conn.close()
 

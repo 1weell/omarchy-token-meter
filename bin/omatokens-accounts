@@ -2,11 +2,14 @@
 """Local account switcher. Credentials stay in the desktop Secret Service."""
 import argparse
 import base64
+from contextlib import closing
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -97,6 +100,33 @@ def catalog():
         raise RuntimeError("Catálogo de contas inválido")
     return [x for x in data if isinstance(x, dict) and x.get("provider") in ("codex", "agy")
             and isinstance(x.get("email"), str) and len(x["email"]) <= 256]
+
+
+def add_account_tiers(items):
+    core = runpy.run_path(str(Path(__file__).resolve().with_name("omatokens")))
+    config = core["load_config"]()
+    recorded = {}
+    try:
+        path = core["DB_PATH"].resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(path, uri=True, timeout=1)) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(account_limits)")}
+            if "tier" in columns:
+                source = "tier_source" if "tier_source" in columns else "''"
+                recorded = {(provider, alias): (tier, origin or "recorded") for provider, alias, tier, origin
+                            in conn.execute(f"SELECT provider, account, tier, {source} FROM account_limits WHERE tier != ''")}
+    except sqlite3.Error:
+        pass
+    for item in items:
+        provider = item["provider"]
+        alias = core["_account_alias"](provider, item["email"], config)
+        tier = core["configured_tier"](provider, alias, config)
+        source = "configured"
+        if not tier and provider == "codex" and item["active"]:
+            tier = core["active_codex_tier"](alias, config)
+            source = "auth"
+        if not tier:
+            tier, source = recorded.get((provider, alias), ("", ""))
+        item.update(tier=tier, tier_source=source)
 
 
 def remember(items, provider, email, data):
@@ -193,6 +223,7 @@ def main():
                     active[provider] = ""
             for item in items:
                 item["active"] = item["email"].casefold() == active[item["provider"]].casefold()
+            add_account_tiers(items)
             print(json.dumps({"ok": True, "accounts": items, "active": active}, ensure_ascii=False))
 
 
