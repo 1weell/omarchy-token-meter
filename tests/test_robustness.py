@@ -51,6 +51,49 @@ class RobustnessTests(unittest.TestCase):
             reported = result["capacity_history"]["reported"]
             self.assertEqual([(row["window"], row["capacity_usd"]) for row in reported], [("5h", 12.5)])
 
+    def test_unconfigured_codex_default_is_hidden_after_account_identification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "tokens.db"
+            limits = json.dumps([{"label": "5h window", "percent": 0.1, "capacityUsd": 12.5}])
+            with mock.patch.object(core, "DATA_DIR", root), mock.patch.object(core, "DB_PATH", path):
+                conn = core.get_db()
+            self.addCleanup(conn.close)
+            conn.execute(
+                "INSERT INTO provider_meta (provider,name,tier,active_account,updated_at) VALUES (?,?,?,?,?)",
+                ("codex", "Codex", "Business", "real", "2026-12-05T00:00:00"),
+            )
+            conn.executemany(
+                "INSERT INTO account_limits (provider,account,limits_json,updated_ts,tier) VALUES (?,?,?,?,?)",
+                [("codex", name, limits, 100, "Business") for name in ("default", "real")],
+            )
+            conn.execute(
+                "INSERT INTO quota_snapshots (provider,account,label,ts,percent,cum_tokens) VALUES (?,?,?,?,?,0)",
+                ("codex", "default", "5h window", int(web.time.time()), 0.1),
+            )
+            conn.commit()
+            with (
+                mock.patch.object(web, "TOKENS_DB_PATH", path),
+                mock.patch.object(web, "_load_config_ro", return_value={}),
+                mock.patch.object(web, "_get_currency_and_rate", return_value=("USD", 5.0)),
+                mock.patch.object(core, "load_config", return_value={}),
+                mock.patch.object(core, "configured_accounts", return_value=set()),
+                mock.patch.object(web.CORE, "configured_accounts", return_value=set()) as configured,
+            ):
+                self.assertEqual({r["account"] for r in core.compute_quotas(conn, "2026-12-05", "2026-11-29")}, {"real"})
+                self.assertEqual({r["account"] for r in web.api_filters()["accounts"]}, {"real"})
+                result = web.api_quota_history({})
+                self.assertEqual({r["account"] for r in result["accounts"]}, {"real"})
+                self.assertEqual({r["account"] for r in result["capacity_history"]["reported"]}, {"real"})
+                self.assertEqual(result["buckets"], [])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM quota_snapshots").fetchone()[0], 1)
+                configured.return_value = {("codex", "default")}
+                self.assertEqual({r["account"] for r in web.api_quota_history({})["accounts"]}, {"real", "default"})
+                configured.return_value = set()
+                conn.execute("UPDATE provider_meta SET active_account = 'default' WHERE provider = 'codex'")
+                conn.commit()
+                self.assertEqual({r["account"] for r in web.api_quota_history({})["accounts"]}, {"real", "default"})
+
     def test_static_mjs_is_served_as_javascript(self):
         self.assertEqual(
             web._static_content_type(Path("refresh.mjs")),

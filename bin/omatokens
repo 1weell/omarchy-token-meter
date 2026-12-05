@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 HOME = Path.home()
 XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
@@ -452,6 +452,14 @@ def configured_accounts(cfg: dict[str, Any]) -> set[tuple[str, str]]:
         if isinstance(row, dict) and row.get("provider") in ("agy", "codex")
         and isinstance(row.get("email"), str) and 0 < len(row["email"]) <= 256
     }
+
+
+def hide_codex_default(conn: sqlite3.Connection, configured: set[tuple[str, str]]) -> bool:
+    """Retire the unidentified Codex fallback once a named account is active."""
+    if ("codex", "default") in configured:
+        return False
+    row = conn.execute("SELECT active_account FROM provider_meta WHERE provider = 'codex'").fetchone()
+    return bool(row and row[0] and row[0] != "default")
 
 
 def configured_tier(provider: str, account: str, cfg: dict[str, Any]) -> str:
@@ -1911,7 +1919,9 @@ def _sum_filtered_usage(
 
 def compute_quotas(conn: sqlite3.Connection, today_s: str, week_s: str) -> list[dict[str, Any]]:
     quotas: list[dict[str, Any]] = []
-    acct_tiers = (load_config().get("account_tiers") or {})
+    cfg = load_config()
+    acct_tiers = cfg.get("account_tiers") or {}
+    hide_default = hide_codex_default(conn, configured_accounts(cfg))
     try:
         rows = conn.execute(
             """
@@ -1956,6 +1966,8 @@ def compute_quotas(conn: sqlite3.Connection, today_s: str, week_s: str) -> list[
     for r in all_rows:
         pid_s = str(r["provider"])
         acct_s = str(r["account"])
+        if hide_default and (pid_s, acct_s) == ("codex", "default"):
+            continue
         is_act_row = bool(r["is_active"])
         resolved_tier = str(
             acct_tiers.get(f"{pid_s}:{acct_s}")

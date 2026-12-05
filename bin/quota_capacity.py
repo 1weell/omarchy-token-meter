@@ -87,6 +87,8 @@ def build_capacity_history(
     accounts: list[dict[str, Any]],
     provider: str = "",
     account: str = "",
+    *,
+    hide_codex_default: bool = False,
 ) -> dict[str, Any]:
     tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     empty = {"rate_table_version": core.RATE_TABLE_VERSION, "accounts": accounts, "series": [], "reported": []}
@@ -125,6 +127,8 @@ def build_capacity_history(
 
     snapshots: dict[tuple[str, str, str], list[sqlite3.Row]] = defaultdict(list)
     for row in rows:
+        if hide_codex_default and (row["provider"], row["account"]) == ("codex", "default"):
+            continue
         clean_label = core._normalize_quota_label(str(row["label"] or ""))
         snapshots[(str(row["provider"]), str(row["account"]), clean_label)].append(row)
 

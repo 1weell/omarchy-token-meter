@@ -932,7 +932,13 @@ def api_filters() -> dict[str, Any]:
                ORDER BY provider, account"""
         ).fetchall()
         account_keys = {(str(r["provider"]), str(r["account"])) for r in acct_rows}
-        account_keys.update(CORE.configured_accounts(cfg))
+        configured = CORE.configured_accounts(cfg)
+        account_keys.update(configured)
+        if ("codex", "default") in account_keys and CORE.hide_codex_default(conn, configured):
+            if not conn.execute(
+                "SELECT 1 FROM daily_totals WHERE provider = 'codex' AND account = 'default' LIMIT 1"
+            ).fetchone():
+                account_keys.discard(("codex", "default"))
         providers = sorted({provider for provider, _ in account_keys})
         accounts = [
             {
@@ -2504,6 +2510,8 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
         current_labels: dict[tuple[str, str], set[str]] = {}
         accounts_map: dict[tuple[str, str], dict[str, Any]] = {}
         config = _load_config_ro()
+        configured_accounts = CORE.configured_accounts(config)
+        hide_default = CORE.hide_codex_default(conn, configured_accounts)
         reported: dict[tuple[str, str, str], dict[str, Any]] = {}
         include_capacity = q.get("latest") != "1"
 
@@ -2511,8 +2519,10 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
             prov_s: str, acct_s: str, limits_raw: str, updated_ts: int, is_active: bool,
             al_tier: str = "", tier_source: str = "",
         ) -> None:
-            pm = pm_map.get(prov_s, {})
             key = (prov_s, acct_s)
+            if hide_default and key == ("codex", "default"):
+                return
+            pm = pm_map.get(prov_s, {})
             configured = CORE.configured_tier(prov_s, acct_s, config)
             live = CORE.active_codex_tier(acct_s, config) if is_active and prov_s == "codex" else ""
             resolved_t = configured or live or al_tier or (str(pm.get("tier") or "") if is_active else "")
@@ -2614,7 +2624,7 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
             if (p_s, a_s) not in accounts_map and (p_s in ("agy", "codex") or str(pm.get("limits_json") or "[]") != "[]"):
                 _parse_limits_into(p_s, a_s, str(pm.get("limits_json") or "[]"), now_ts, True)
 
-        for p_s, a_s in CORE.configured_accounts(config):
+        for p_s, a_s in configured_accounts:
             if provider and provider.lower() != "all" and p_s != provider:
                 continue
             if account and account.lower() != "all" and a_s != account:
@@ -2665,6 +2675,8 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
         buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
         for r in conn.execute(sql, params).fetchall():
             key = (str(r["provider"]), str(r["account"]), str(r["label"]))
+            if hide_default and key[:2] == ("codex", "default"):
+                continue
             b = buckets.setdefault(key, {"provider": key[0], "account": key[1], "label": key[2], "points": [], "reset_values": [], "resets_at": ""})
             b["points"].append([int(r["ts"]), round(float(r["percent"] or 0.0), 4)])
             reset_value = str(r["resets_at"] or "")
@@ -2905,6 +2917,7 @@ def api_quota_history(q: dict[str, str]) -> dict[str, Any]:
                 conn, CORE, now_ts, accounts_out,
                 provider="" if provider.lower() == "all" else provider,
                 account="" if account.lower() == "all" else account,
+                hide_codex_default=hide_default,
             )
             capacity["reported"] = list(reported.values())
             payload["capacity_history"] = capacity
