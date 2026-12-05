@@ -1056,7 +1056,7 @@ Panel {
             var acct = String(q.account || "default")
             var key = prov + "::" + acct
             if (!map[key]) {
-              map[key] = { key: key, provider: prov, account: acct, active: false, activeItems: [], idleItems: [] }
+              map[key] = { key: key, provider: prov, account: acct, tier: String(q.tier || "").trim(), active: false, activeItems: [], idleItems: [] }
               order.push(map[key])
             }
             if (q.active === true) map[key].active = true
@@ -2266,7 +2266,9 @@ Panel {
                         font.pixelSize: Style.font.caption
                         font.bold: modelData.active
                         elide: Text.ElideRight
-                        width: Math.min(implicitWidth, Math.max(0, qGrpRow.width - qDot.width - (qActiveTag.visible ? qActiveTag.width + qGrpRow.spacing : 0) - qGrpRow.spacing))
+                        width: Math.min(implicitWidth, Math.max(0, qGrpRow.width - qDot.width
+                          - qTier.width - qGrpRow.spacing * 2
+                          - (qActiveTag.visible ? qActiveTag.width + qGrpRow.spacing : 0)))
                         anchors.verticalCenter: parent.verticalCenter
 
                         MouseArea {
@@ -2275,6 +2277,18 @@ Panel {
                           cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                           onClicked: root.toggleAccount(modelData.account)
                         }
+                      }
+
+                      Text {
+                        id: qTier
+                        textFormat: Text.PlainText
+                        text: root.plain("· " + (modelData.tier || "Unknown plan"))
+                        color: modelData.tier ? root.foreground : root.dim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        anchors.verticalCenter: parent.verticalCenter
+                        elide: Text.ElideRight
+                        width: Math.min(implicitWidth, qGrpRow.width * 0.4)
                       }
 
                       Rectangle {
